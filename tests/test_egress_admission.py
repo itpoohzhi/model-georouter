@@ -324,8 +324,9 @@ def test_f08_v2_validation_and_sliding_stream_budget() -> None:
 
     async def _run() -> None:
         for bad_kwargs in (
-            {"T_pre": 20.0, "f08_v2_risk_ack": F08_V2_RISK_ACK},
+            {"T_pre": 601.0, "f08_v2_risk_ack": F08_V2_RISK_ACK},
             {"T_idle": 120.0, "f08_v2_risk_ack": F08_V2_RISK_ACK},
+            {"T_idle": 901.0, "f08_v2_risk_ack": F08_V2_RISK_ACK},
             {"scope": "generateContent", "f08_v2_risk_ack": F08_V2_RISK_ACK},
             {"client_timeout_s": 179.0},
             {"client_timeout_s": None, "f08_v2_risk_ack": "wrong-ack"},

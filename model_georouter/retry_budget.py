@@ -28,6 +28,9 @@ from .transport_failover import (
 __all__ = [
     "BRIDGE_OWNER",
     "F08_V2_CLIENT_MARGIN",
+    "F08_V2_MAX_NON_STREAM_DEADLINE",
+    "F08_V2_MAX_T_IDLE",
+    "F08_V2_MAX_T_PRE",
     "F08_V2_NON_STREAM_DEADLINE",
     "F08_V2_POLICY",
     "F08_V2_RISK_ACK",
@@ -72,6 +75,7 @@ _F08_MAX_PRE_SEND_RETRIES = 2
 _F08_MAX_PRIMARY_HEADER_SECONDS = 5.0
 F08_V2_POLICY, F08_V2_STREAM_MARKER, F08_V2_RISK_ACK = "v2", "streamGenerateContent", "AD-003/2026-11-14"
 F08_V2_T_PRE, F08_V2_T_IDLE, F08_V2_NON_STREAM_DEADLINE, F08_V2_CLIENT_MARGIN = 19.0, 150.0, 40.0, 11.0
+F08_V2_MAX_T_PRE, F08_V2_MAX_T_IDLE, F08_V2_MAX_NON_STREAM_DEADLINE = 600.0, 900.0, 600.0
 
 
 def _require_finite_positive(value: float, name: str) -> None:
@@ -163,19 +167,29 @@ def validate_f08_v2(t_pre: object = F08_V2_T_PRE, t_idle: object = F08_V2_T_IDLE
     pre, idle = (t_pre if T_pre is None else T_pre), (t_idle if T_idle is None else T_idle)
     if (
         not _is_finite_num(pre)
-        or float(pre) != F08_V2_T_PRE
+        or not (F08_V2_T_PRE <= float(pre) <= F08_V2_MAX_T_PRE)
         or not _is_finite_num(idle)
-        or float(idle) != F08_V2_T_IDLE
+        or not (F08_V2_T_IDLE <= float(idle) <= F08_V2_MAX_T_IDLE)
     ):
-        raise ConfigError(f"f08_v2: T_pre must be 19s and T_idle must be 150s, got T_pre={pre!r}, T_idle={idle!r}")
-    if not _is_finite_num(non_stream_deadline) or float(non_stream_deadline) != F08_V2_NON_STREAM_DEADLINE:
-        raise ConfigError(f"f08_v2.non_stream_deadline: must be 40s, got {non_stream_deadline!r}")
+        raise ConfigError(
+            f"f08_v2: T_pre must be in [{F08_V2_T_PRE:g}s, {F08_V2_MAX_T_PRE:g}s] and "
+            f"T_idle in [{F08_V2_T_IDLE:g}s, {F08_V2_MAX_T_IDLE:g}s], got T_pre={pre!r}, T_idle={idle!r}"
+        )
+    pre_val, idle_val = float(pre), float(idle)
+    if not _is_finite_num(non_stream_deadline) or not (
+        F08_V2_NON_STREAM_DEADLINE <= float(non_stream_deadline) <= F08_V2_MAX_NON_STREAM_DEADLINE
+    ):
+        raise ConfigError(
+            f"f08_v2.non_stream_deadline: must be in [{F08_V2_NON_STREAM_DEADLINE:g}s, "
+            f"{F08_V2_MAX_NON_STREAM_DEADLINE:g}s], got {non_stream_deadline!r}"
+        )
+    ns_val = float(non_stream_deadline)
     if not isinstance(scope, str) or scope != F08_V2_STREAM_MARKER:
         raise ConfigError(f"f08_v2.scope: must be {F08_V2_STREAM_MARKER!r}, got {scope!r}")
     if client_timeout_s is not None:
         if (
             not _is_finite_num(client_timeout_s)
-            or F08_V2_T_PRE + F08_V2_T_IDLE > float(client_timeout_s) - F08_V2_CLIENT_MARGIN
+            or pre_val + idle_val > float(client_timeout_s) - F08_V2_CLIENT_MARGIN
         ):
             raise ConfigError(
                 f"f08_v2.client_timeout_s: T_pre + T_idle must be <= client_timeout_s - 11, got {client_timeout_s!r}"
@@ -185,7 +199,8 @@ def validate_f08_v2(t_pre: object = F08_V2_T_PRE, t_idle: object = F08_V2_T_IDLE
         raise ConfigError(f"f08_v2.f08_v2_risk_ack: must be {F08_V2_RISK_ACK!r} when client_timeout_s is None")
     else:
         ct_val = None
-    return F08V2Budget(F08_V2_T_PRE, F08_V2_T_IDLE, F08_V2_NON_STREAM_DEADLINE, scope, ct_val, f08_v2_risk_ack if isinstance(f08_v2_risk_ack, str) else None)  # fmt: skip
+    ack_val = f08_v2_risk_ack if isinstance(f08_v2_risk_ack, str) else None
+    return F08V2Budget(pre_val, idle_val, ns_val, scope, ct_val, ack_val, T_pre=pre_val, T_idle=idle_val)
 
 
 @dataclass(frozen=True, slots=True)
