@@ -55,11 +55,11 @@ def test_f08_v2_constants_and_sliding_default() -> None:
 @pytest.mark.parametrize(
     ("kwargs", "match"),
     [
-        ({"t_pre": 18.0, "client_timeout_s": 180.0}, "T_pre must be 19s"),
-        ({"T_pre": 20.0, "client_timeout_s": 180.0}, "T_pre must be 19s"),
-        ({"t_idle": 149.0, "client_timeout_s": 180.0}, "T_idle must be 150s"),
-        ({"T_idle": 160.0, "client_timeout_s": 180.0}, "T_idle must be 150s"),
-        ({"t_pre": True, "client_timeout_s": 180.0}, "T_pre must be 19s"),
+        ({"t_pre": 18.0, "client_timeout_s": 180.0}, "T_pre must be in"),
+        ({"T_pre": 601.0, "client_timeout_s": 1000.0}, "T_pre must be in"),
+        ({"t_idle": 149.0, "client_timeout_s": 180.0}, "T_idle in"),
+        ({"T_idle": 901.0, "client_timeout_s": 1200.0}, "T_idle in"),
+        ({"t_pre": True, "client_timeout_s": 180.0}, "T_pre must be in"),
         ({"scope": "generateContent", "client_timeout_s": 180.0}, "f08_v2.scope"),
     ],
 )
@@ -67,13 +67,53 @@ def test_f08_v2_rejects_modified_t_pre_t_idle_or_scope(
     kwargs: dict[str, object],
     match: str,
 ) -> None:
-    """Отклоняет любые отклонения констант T_pre=19s, T_idle=150s и маркера потока."""
+    """Отклоняет выход T_pre/T_idle за калиброванные границы [19..600]/[150..900] и неверный маркер потока."""
     with pytest.raises(ConfigError, match=match):
         _ = validate_f08_v2(**kwargs)
 
 
+def test_f08_v2_accepts_calibrated_sliding_ranges_and_enforces_dynamic_margin() -> None:
+    """Принимает расширенные T_pre<=600s, T_idle<=900s, non_stream<=600s при соблюдении динамического запаса."""
+    budget = validate_f08_v2(
+        t_pre=600.0,
+        t_idle=900.0,
+        client_timeout_s=1511.0,
+        non_stream_deadline=600.0,
+    )
+    assert (budget.t_pre, budget.T_pre) == (600.0, 600.0)
+    assert (budget.t_idle, budget.T_idle) == (900.0, 900.0)
+    assert budget.non_stream_deadline == 600.0
+    assert budget.client_timeout_s == 1511.0
+
+    # При нарушении динамического инварианта max(T_pre + T_idle, non_stream_deadline) <= client_timeout_s - 11 — отказ
+    with pytest.raises(ConfigError, match="client_timeout_s"):
+        _ = validate_f08_v2(t_pre=600.0, t_idle=900.0, client_timeout_s=1510.99)
+    with pytest.raises(ConfigError, match="client_timeout_s"):
+        _ = validate_f08_v2(client_timeout_s=180.0, non_stream_deadline=170.0)
+    with pytest.raises(ConfigError, match="client_timeout_s"):
+        _ = EgressAdmission(f08_policy="v2", client_timeout_s=180.0, total_egress_deadline=600.0)
+
+    # EgressAdmission в рантайме применяет калиброванные t_pre / t_idle / non_stream_deadline
+    adm = EgressAdmission(
+        {"de": {"egress_id": "eg-de", "proxies": ["http://127.0.0.1:8080"]}},
+        f08_policy="v2",
+        t_pre=300.0,
+        t_idle=450.0,
+        total_egress_deadline=120.0,
+        client_timeout_s=800.0,
+    )
+    with adm.admit("de", STREAM_PATH, started_at=10.0, now=10.0) as st:
+        assert st.t_pre_s == pytest.approx(300.0)
+        assert st.sliding_idle_s == pytest.approx(450.0)
+        assert st.deadline.remaining(now=10.0) == pytest.approx(450.0)
+    with adm.admit("de", NON_STREAM_PATH, started_at=10.0, now=10.0) as nst:
+        assert nst.t_pre_s == pytest.approx(300.0)
+        assert nst.sliding_idle_s is None
+        assert nst.deadline.remaining(now=10.0) == pytest.approx(120.0)
+
+
 def test_non_streaming_paths_preserve_40s_deadline() -> None:
-    """Не-streaming пути сохраняют жёсткий бюджет 40s даже при активной политике v2."""
+    """По умолчанию не-streaming пути сохраняют 40s (калибруемо в [40s, 600s] при запасе client_timeout_s - 11s)."""
     budget = validate_f08_v2(client_timeout_s=180.0)
 
     dl_non_stream, t_pre, sliding_idle = budget.resolve_for_path(
@@ -107,11 +147,13 @@ def test_non_streaming_paths_preserve_40s_deadline() -> None:
         _ = ticket.on_chunk(now=35.0)
         assert ticket.deadline.remaining(now=35.0) == pytest.approx(15.0)
 
-    # Попытка переопределить non_stream_deadline != 40s отклоняется
+    # Попытка задать non_stream_deadline вне [40s, 600s] отклоняется
     with pytest.raises(ConfigError, match="non_stream_deadline"):
-        _ = validate_f08_v2(client_timeout_s=180.0, non_stream_deadline=60.0)
+        _ = validate_f08_v2(client_timeout_s=180.0, non_stream_deadline=39.0)
     with pytest.raises(ConfigError, match="non_stream_deadline"):
-        _ = EgressAdmission(f08_policy="v2", client_timeout_s=180.0, total_egress_deadline=60.0)
+        _ = validate_f08_v2(client_timeout_s=180.0, non_stream_deadline=601.0)
+    with pytest.raises(ConfigError, match="non_stream_deadline"):
+        _ = EgressAdmission(f08_policy="v2", client_timeout_s=180.0, total_egress_deadline=601.0)
 
 
 @pytest.mark.parametrize("valid_timeout", [180.0, 180, 185.5, 300.0])
