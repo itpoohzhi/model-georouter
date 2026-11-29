@@ -85,13 +85,35 @@ def test_f08_v2_accepts_calibrated_sliding_ranges_and_enforces_dynamic_margin() 
     assert budget.non_stream_deadline == 600.0
     assert budget.client_timeout_s == 1511.0
 
-    # При нарушении динамического инварианта T_pre + T_idle <= client_timeout_s - 11 — отказ
+    # При нарушении динамического инварианта max(T_pre + T_idle, non_stream_deadline) <= client_timeout_s - 11 — отказ
     with pytest.raises(ConfigError, match="client_timeout_s"):
         _ = validate_f08_v2(t_pre=600.0, t_idle=900.0, client_timeout_s=1510.99)
+    with pytest.raises(ConfigError, match="client_timeout_s"):
+        _ = validate_f08_v2(client_timeout_s=180.0, non_stream_deadline=170.0)
+    with pytest.raises(ConfigError, match="client_timeout_s"):
+        _ = EgressAdmission(f08_policy="v2", client_timeout_s=180.0, total_egress_deadline=600.0)
+
+    # EgressAdmission в рантайме применяет калиброванные t_pre / t_idle / non_stream_deadline
+    adm = EgressAdmission(
+        {"de": {"egress_id": "eg-de", "proxies": ["http://127.0.0.1:8080"]}},
+        f08_policy="v2",
+        t_pre=300.0,
+        t_idle=450.0,
+        total_egress_deadline=120.0,
+        client_timeout_s=800.0,
+    )
+    with adm.admit("de", STREAM_PATH, started_at=10.0, now=10.0) as st:
+        assert st.t_pre_s == pytest.approx(300.0)
+        assert st.sliding_idle_s == pytest.approx(450.0)
+        assert st.deadline.remaining(now=10.0) == pytest.approx(450.0)
+    with adm.admit("de", NON_STREAM_PATH, started_at=10.0, now=10.0) as nst:
+        assert nst.t_pre_s == pytest.approx(300.0)
+        assert nst.sliding_idle_s is None
+        assert nst.deadline.remaining(now=10.0) == pytest.approx(120.0)
 
 
 def test_non_streaming_paths_preserve_40s_deadline() -> None:
-    """Не-streaming пути сохраняют жёсткий бюджет 40s даже при активной политике v2."""
+    """По умолчанию не-streaming пути сохраняют 40s (калибруемо в [40s, 600s] при запасе client_timeout_s - 11s)."""
     budget = validate_f08_v2(client_timeout_s=180.0)
 
     dl_non_stream, t_pre, sliding_idle = budget.resolve_for_path(

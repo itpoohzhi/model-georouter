@@ -189,10 +189,11 @@ def validate_f08_v2(t_pre: object = F08_V2_T_PRE, t_idle: object = F08_V2_T_IDLE
     if client_timeout_s is not None:
         if (
             not _is_finite_num(client_timeout_s)
-            or pre_val + idle_val > float(client_timeout_s) - F08_V2_CLIENT_MARGIN
+            or max(pre_val + idle_val, ns_val) > float(client_timeout_s) - F08_V2_CLIENT_MARGIN
         ):
             raise ConfigError(
-                f"f08_v2.client_timeout_s: T_pre + T_idle must be <= client_timeout_s - 11, got {client_timeout_s!r}"
+                "f08_v2.client_timeout_s: max(T_pre + T_idle, non_stream_deadline) "
+                f"must be <= client_timeout_s - 11, got {client_timeout_s!r}"
             )
         ct_val: float | None = float(client_timeout_s)
     elif f08_v2_risk_ack != F08_V2_RISK_ACK:
