@@ -367,7 +367,8 @@ class ProxyPoolManager:
             return [e for e in endpoints if self._penalties.get(e.raw, 0.0) <= now and e.raw not in excluded]
 
     def ensure_available(self, pool: PoolConfig) -> None:
-        if pool.type != "direct" and not self.available(pool, allow_keep_alive=self._fsm is not None):
+        fsm = self._fsm
+        if pool.type != "direct" and not (fsm.has_available(self.endpoints(pool)) if fsm else self.available(pool)):
             raise AllProxiesPenalizedError(pool.name)
 
     def select(
@@ -467,10 +468,9 @@ class ProxyPoolManager:
                         raise AllProxiesPenalizedError(pool.name)
                     break
                 tried.add(endpoint.raw)
-            remaining = overall - time.monotonic()
-            if remaining <= 0:
-                last = EgressTimeoutError(f"total egress deadline of {settings.total_deadline:g}s exceeded")
-                break
+            if (remaining := overall - time.monotonic()) <= 0:
+                self._record_fail(endpoint, False, settings.penalty_seconds)
+                raise EgressTimeoutError(f"total egress deadline of {settings.total_deadline:g}s exceeded")
             attempt_start = time.monotonic()
             attempt_deadline = attempt_start + min(settings.connect_timeout, remaining)
             target = endpoint.label if endpoint is not None else f"{host}:{port}"

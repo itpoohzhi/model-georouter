@@ -119,6 +119,17 @@ class ProxyHealthFSM:
         best_rec.state, best_rec.probe_inflight = ProxyNodeState.HALF_OPEN, True
         return [best]
 
+    def has_available(self, endpoints: Sequence[ProxyEndpoint]) -> bool:
+        """Read-only: есть готовый узел или свободный HALF_OPEN-слот; state/probe_inflight не меняются."""
+        now = self._clock()
+        with self._lock:
+            recs = [self._records.get(ep.raw) for ep in endpoints]
+            if any(rec is None or rec.cooldown_until <= now for rec in recs):
+                return True
+            if not self.policy.enabled or len(endpoints) < self.policy.min_pool_for_keep_alive:
+                return False
+            return any(not rec.probe_inflight for rec in recs if rec is not None)
+
     def available_endpoints(
         self, endpoints: Sequence[ProxyEndpoint], exclude: set[str], *, allow_keep_alive: bool = False
     ) -> tuple[list[ProxyEndpoint], bool]:

@@ -7,9 +7,9 @@ import random
 import pytest
 
 from model_georouter.config import PoolConfig
-from model_georouter.errors import AllProxiesPenalizedError
+from model_georouter.errors import AllProxiesPenalizedError, EgressTimeoutError
 from model_georouter.proxy_health_fsm import ProxyHealthFSM, ProxyHealthPolicy, ProxyNodeState
-from model_georouter.proxy_pool import ProxyEndpoint, ProxyPoolManager
+from model_georouter.proxy_pool import EgressSettings, ProxyEndpoint, ProxyPoolManager
 
 
 def test_exponential_backoff_and_half_open_single_probe() -> None:
@@ -49,3 +49,58 @@ def test_one_proxy_pool_preserves_legacy_fast_fail_even_with_policy() -> None:
     mgr.penalize(ep, 30.0)
     with pytest.raises(AllProxiesPenalizedError):
         mgr.ensure_available(pool)
+
+
+def test_has_available_is_read_only_for_penalized_multi_pool() -> None:
+    now = [10.0]
+    mgr = ProxyPoolManager(clock=lambda: now[0], health_policy=ProxyHealthPolicy(enabled=True))
+    pool = PoolConfig(
+        name="multi",
+        type="http_connect",
+        strategy="first_available",
+        proxies=("http://127.0.0.1:9001", "http://127.0.0.1:9002", "http://127.0.0.1:9003"),
+    )
+    for ep in mgr.endpoints(pool):
+        mgr.penalize(ep, 30.0)
+
+    for _ in range(10):
+        mgr.ensure_available(pool)
+
+    assert mgr._fsm is not None
+    assert sum(rec.probe_inflight for rec in mgr._fsm._records.values()) == 0
+
+    picked = mgr.select(pool, allow_keep_alive=True)
+    assert picked is not None
+    assert sum(rec.probe_inflight for rec in mgr._fsm._records.values()) == 1
+
+
+def test_connect_deadline_releases_half_open_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [10.0]
+    mgr = ProxyPoolManager(clock=lambda: now[0], health_policy=ProxyHealthPolicy(enabled=True))
+    pool = PoolConfig(
+        name="multi",
+        type="http_connect",
+        strategy="first_available",
+        proxies=("http://127.0.0.1:9001", "http://127.0.0.1:9002"),
+    )
+    for ep in mgr.endpoints(pool):
+        mgr.penalize(ep, 30.0)
+
+    ticks = iter([0.0, 1000.0])
+    monkeypatch.setattr("model_georouter.proxy_pool.time.monotonic", lambda: next(ticks, 1000.0))
+
+    with pytest.raises(EgressTimeoutError):
+        mgr.connect(pool, "example.com", 443, EgressSettings(5.0, 10.0, 1, 30.0))
+
+    assert mgr._fsm is not None
+    assert sum(rec.probe_inflight for rec in mgr._fsm._records.values()) == 0
+
+
+def test_has_available_single_proxy_keeps_fast_fail() -> None:
+    now = [10.0]
+    fsm = ProxyHealthFSM(ProxyHealthPolicy(enabled=True), clock=lambda: now[0])
+    ep = ProxyEndpoint("http", "127.0.0.1", 9001, "", "", "http://127.0.0.1:9001")
+    assert fsm.has_available([ep]) is True
+
+    fsm.record_failure(ep.raw, 30.0, pool_size=1)
+    assert fsm.has_available([ep]) is False
