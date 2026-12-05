@@ -853,19 +853,16 @@ def test_cloudcode_transform_response_handles_gzip() -> None:
     assert new_head.get("content-length") == str(len(new_body))
 
 
-def _cloudcode_head_403() -> ResponseHead:
-    """Заголовки гео-403 с полями, которые синтетический ответ обязан заменить или удалить."""
-    return ResponseHead(
-        "HTTP/1.1",
-        403,
-        "Forbidden",
-        [
-            ("Content-Type", "application/json"),
-            ("Content-Length", "999"),
-            ("Transfer-Encoding", "chunked"),
-            ("Content-Encoding", "gzip"),
-        ],
-    )
+def _cloudcode_head_403(*, compressed: bool = False) -> ResponseHead:
+    """Заголовки гео-403; compressed=True добавляет Content-Encoding: gzip для реально сжатого тела."""
+    headers = [
+        ("Content-Type", "application/json"),
+        ("Content-Length", "999"),
+        ("Transfer-Encoding", "chunked"),
+    ]
+    if compressed:
+        headers.append(("Content-Encoding", "gzip"))
+    return ResponseHead("HTTP/1.1", 403, "Forbidden", headers)
 
 
 def test_cloudcode_geo_403_load_code_assist_is_replaced_with_synthetic_200() -> None:
@@ -901,7 +898,12 @@ def test_cloudcode_geo_403_onboard_user_is_replaced_with_done_response() -> None
     route = CLOUDCODE.route("/cloudcode/v1internal:onboardUser")
     assert route is not None
     error_body: dict[str, object] = {
-        "error": {"code": 403, "message": "denied", "details": [{"reason": "UNSUPPORTED_LOCATION"}]}
+        "error": {
+            "code": 403,
+            "status": "PERMISSION_DENIED",
+            "message": "denied",
+            "details": [{"reason": "UNSUPPORTED_LOCATION"}],
+        }
     }
     new_head, new_body = CLOUDCODE.transform_response(
         route, _cloudcode_head_403(), json.dumps(error_body).encode("utf-8")
@@ -923,6 +925,9 @@ def test_cloudcode_geo_403_fail_safe_returns_original() -> None:
     """Не-гео 403, невалидный JSON и не-dict error возвращаются без изменений (fail-safe)."""
     bodies = [
         json.dumps({"error": {"code": 403, "status": "PAYMENT_REQUIRED", "message": "pay"}}).encode("utf-8"),
+        json.dumps({"error": {"code": 403, "status": "PAYMENT_REQUIRED", "message": "UNSUPPORTED_LOCATION"}}).encode(
+            "utf-8"
+        ),
         json.dumps({"error": {"code": 403}}).encode("utf-8"),
         b"not a valid json {{",
         json.dumps({"error": "not available in your location"}).encode("utf-8"),
@@ -1027,3 +1032,88 @@ def test_cloudcode_transform_response_handles_corrupt_gzip() -> None:
     new_head, new_body = CLOUDCODE.transform_response(route, head, corrupt_gzip)
     assert new_body == corrupt_gzip
     assert new_head == head
+
+
+def test_cloudcode_geo_403_gzip_body_is_decompressed_and_replaced() -> None:
+    """Реально сжатый gzip гео-403 распаковывается и подменяется синтетическим 200 (RW-001)."""
+    import gzip
+
+    route = CLOUDCODE.route("/cloudcode/v1internal:loadCodeAssist")
+    assert route is not None
+    error_body: dict[str, object] = {
+        "error": {
+            "code": 403,
+            "status": "PERMISSION_DENIED",
+            "message": "Gemini Code Assist is not available in your location",
+            "details": [{"reason": "UNSUPPORTED_LOCATION"}],
+        }
+    }
+    body = gzip.compress(json.dumps(error_body).encode("utf-8"))
+    head = _cloudcode_head_403(compressed=True)
+    new_head, new_body = CLOUDCODE.transform_response(route, head, body)
+
+    assert new_head.status == 200
+    assert new_head.reason == "OK"
+    assert not new_body.startswith(b"\x1f\x8b")
+    transformed = _load(new_body)
+    assert [tier["id"] for tier in transformed["allowedTiers"]] == ["standard-tier"]
+    assert transformed["ineligibleTiers"] == []
+    assert new_head.get("content-encoding") is None
+    assert new_head.get("transfer-encoding") is None
+    assert new_head.get("content-length") == str(len(new_body))
+    assert new_head.get("content-type") == "application/json"
+
+
+def test_cloudcode_geo_403_corrupt_gzip_fail_safe_returns_original() -> None:
+    """Битый gzip и неподдерживаемое сжатие при 403 возвращают исходные head/body (RW-001)."""
+    corrupt_gzip = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xff\xff\x00\x00"
+    for path in ("/cloudcode/v1internal:loadCodeAssist", "/cloudcode/v1internal:onboardUser"):
+        route = CLOUDCODE.route(path)
+        assert route is not None
+        head = _cloudcode_head_403(compressed=True)
+        new_head, new_body = CLOUDCODE.transform_response(route, head, corrupt_gzip)
+        assert new_body == corrupt_gzip
+        assert new_head == head
+        assert new_head.status == 403
+        br_head = ResponseHead("HTTP/1.1", 403, "Forbidden", [("Content-Encoding", "br")])
+        body = json.dumps({"error": {"message": "not available in your location"}}).encode("utf-8")
+        new_head, new_body = CLOUDCODE.transform_response(route, br_head, body)
+        assert new_body == body
+        assert new_head == br_head
+
+
+def test_cloudcode_403_license_and_extra_fields_are_not_geo() -> None:
+    """Лицензионный текст и гео-строка в постороннем ключе не дают синтетический 200 (RW-002)."""
+    license_message: dict[str, object] = {
+        "error": {
+            "code": 403,
+            "status": "PERMISSION_DENIED",
+            "message": "This user does not have a valid license",
+        }
+    }
+    license_detail: dict[str, object] = {
+        "error": {
+            "code": 403,
+            "status": "PERMISSION_DENIED",
+            "message": "denied",
+            "details": [{"reason": "LICENSE_INVALID", "message": "not a valid license"}],
+        }
+    }
+    extra_key: dict[str, object] = {
+        "error": {
+            "code": 403,
+            "status": "PERMISSION_DENIED",
+            "message": "denied",
+            "extra": "not available in your location",
+        }
+    }
+    for path in ("/cloudcode/v1internal:loadCodeAssist", "/cloudcode/v1internal:onboardUser"):
+        route = CLOUDCODE.route(path)
+        assert route is not None
+        for payload in (license_message, license_detail, extra_key):
+            body = json.dumps(payload).encode("utf-8")
+            head = _cloudcode_head_403()
+            new_head, new_body = CLOUDCODE.transform_response(route, head, body)
+            assert new_body == body
+            assert new_head == head
+            assert new_head.status == 403

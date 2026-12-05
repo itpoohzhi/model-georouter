@@ -36,19 +36,42 @@ class CloudCodeAdapter(ClientAdapter):
             return head.status in (200, 403)
         return False
 
-    _LOCATION_MARKERS = ("not available in your location", "UNSUPPORTED_LOCATION", "not a valid license")
+    _LOCATION_MARKERS = ("not available in your location", "UNSUPPORTED_LOCATION")
 
-    def _transform_geo_403(self, route: AdapterRoute, head: ResponseHead, body: bytes) -> tuple[ResponseHead, bytes]:
-        """403 гео-вердикта -> синтетический 200: клиент проходит проверку и делает онбординг."""
+    def _is_geo_403_error(self, error: dict[str, object]) -> bool:
+        """Узкий структурный предикат гео-403: проверяем только status, details и message.
+
+        Лицензионные ошибки гео-блокировкой не считаются, посторонние ключи error игнорируются,
+        поэтому сериализация всего error в JSON больше не используется.
+        """
+        status = error.get("status")
+        if status is not None and status != "PERMISSION_DENIED":
+            return False
+        details = error.get("details")
+        if isinstance(details, list):
+            for detail in details:
+                if not isinstance(detail, dict):
+                    continue
+                if detail.get("reason") == "UNSUPPORTED_LOCATION":
+                    return True
+                detail_message = detail.get("message")
+                if isinstance(detail_message, str) and any(m in detail_message for m in self._LOCATION_MARKERS):
+                    return True
+        message = error.get("message")
+        return isinstance(message, str) and any(marker in message for marker in self._LOCATION_MARKERS)
+
+    def _transform_geo_403(
+        self, route: AdapterRoute, head: ResponseHead, body: bytes, raw_data: bytes
+    ) -> tuple[ResponseHead, bytes]:
+        """403 гео-вердикта -> синтетический 200; raw_data уже распакован, fail-safe отдаёт исходные head/body."""
         try:
-            payload = json.loads(body)
+            payload = json.loads(raw_data)
         except (ValueError, RecursionError):
             return head, body
         error = payload.get("error") if isinstance(payload, dict) else None
         if not isinstance(error, dict):
             return head, body
-        hay = json.dumps(error, ensure_ascii=False)
-        if not any(marker in hay for marker in self._LOCATION_MARKERS):
+        if not self._is_geo_403_error(error):
             return head, body
 
         if "onboardUser" in route.path:
@@ -83,14 +106,13 @@ class CloudCodeAdapter(ClientAdapter):
         return ResponseHead(version=head.version, status=200, reason="OK", headers=tuple(new_headers)), new_body
 
     def transform_response(self, route: AdapterRoute, head: ResponseHead, body: bytes) -> tuple[ResponseHead, bytes]:
-        """Удаляет ineligibleTiers с причиной UNSUPPORTED_LOCATION из ответа loadCodeAssist при наличии tier."""
+        """Распаковывает gzip, затем подменяет гео-403 или чистит ineligibleTiers с UNSUPPORTED_LOCATION."""
         if not body:
             return head, body
 
-        if head.status == 403:
-            return self._transform_geo_403(route, head, body)
-
-        # Декомпрессия gzip при необходимости
+        # Декомпрессия gzip выполняется один раз до ветвления по статусу: сжатый upstream-403
+        # иначе не парсился бы как JSON и гео-подмена не срабатывала. Исходные head и body
+        # сохраняются для fail-safe возврата при любой ошибке ниже.
         encoding = (head.get("content-encoding") or "").lower()
         raw_data = body
         was_compressed = False
@@ -102,6 +124,9 @@ class CloudCodeAdapter(ClientAdapter):
                 return head, body
         elif encoding and encoding != "identity":
             return head, body
+
+        if head.status == 403:
+            return self._transform_geo_403(route, head, body, raw_data)
 
         try:
             payload = json.loads(raw_data)
