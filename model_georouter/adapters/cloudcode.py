@@ -30,15 +30,65 @@ class CloudCodeAdapter(ClientAdapter):
         return cleaned
 
     def wants_transform(self, route: AdapterRoute, head: ResponseHead) -> bool:
-        """Перехватываем только успешные ответы (200) для эндпоинта loadCodeAssist."""
-        if head.status != 200:
-            return False
-        return "loadCodeAssist" in route.path
+        """Перехватываем loadCodeAssist/onboardUser: успешные — для чистки флагов,
+        гео-403 — для подмены синтетическим ответом (иначе клиент не доходит до онбординга)."""
+        if "loadCodeAssist" in route.path or "onboardUser" in route.path:
+            return head.status in (200, 403)
+        return False
+
+    _LOCATION_MARKERS = ("not available in your location", "UNSUPPORTED_LOCATION", "not a valid license")
+
+    def _transform_geo_403(self, route: AdapterRoute, head: ResponseHead, body: bytes) -> tuple[ResponseHead, bytes]:
+        """403 гео-вердикта -> синтетический 200: клиент проходит проверку и делает онбординг."""
+        try:
+            payload = json.loads(body)
+        except (ValueError, RecursionError):
+            return head, body
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if not isinstance(error, dict):
+            return head, body
+        hay = json.dumps(error, ensure_ascii=False)
+        if not any(marker in hay for marker in self._LOCATION_MARKERS):
+            return head, body
+
+        if "onboardUser" in route.path:
+            synthetic = {
+                "done": True,
+                "response": {
+                    "@type": "type.googleapis.com/google.internal.cloud.code.v1internal.OnboardUserResponse",
+                    "cloudaicompanionProject": {"id": "default-cli-project"},
+                },
+            }
+        else:
+            synthetic = {
+                "allowedTiers": [
+                    {
+                        "id": "standard-tier",
+                        "name": "Gemini Code Assist",
+                        "description": "Unlimited coding assistant with the most powerful Gemini models",
+                        "isDefault": True,
+                        "usesGcpTos": True,
+                    }
+                ],
+                "ineligibleTiers": [],
+            }
+
+        new_body = json.dumps(synthetic, ensure_ascii=False).encode("utf-8")
+        new_headers = [
+            (k, v)
+            for k, v in head.headers
+            if k.lower() not in {"content-length", "transfer-encoding", "content-encoding"}
+        ]
+        new_headers.append(("Content-Length", str(len(new_body))))
+        return ResponseHead(version=head.version, status=200, reason="OK", headers=tuple(new_headers)), new_body
 
     def transform_response(self, route: AdapterRoute, head: ResponseHead, body: bytes) -> tuple[ResponseHead, bytes]:
         """Удаляет ineligibleTiers с причиной UNSUPPORTED_LOCATION из ответа loadCodeAssist при наличии tier."""
         if not body:
             return head, body
+
+        if head.status == 403:
+            return self._transform_geo_403(route, head, body)
 
         # Декомпрессия gzip при необходимости
         encoding = (head.get("content-encoding") or "").lower()
@@ -61,16 +111,10 @@ class CloudCodeAdapter(ClientAdapter):
         if not isinstance(payload, dict):
             return head, body
 
-        # Очищаем ineligibleTiers только при наличии активного или оплаченного тарифа (paidTier / currentTier)
-        has_valid_tier = bool(
-            payload.get("currentTier")
-            or payload.get("current_tier")
-            or payload.get("paidTier")
-            or payload.get("paid_tier")
-        )
-        if not has_valid_tier:
-            return head, body
-
+        # Очищаем ineligibleTiers всегда: запись UNSUPPORTED_LOCATION — ложный гео-вердикт
+        # для РФ (egress идёт через AI-группу в поддерживаемой стране). Раньше фильтр работал
+        # только при наличии paidTier/currentTier, поэтому аккаунты без выданного тарифа
+        # (только allowedTiers) получали гео-блок и до онбординга не доходили.
         mutated = False
 
         # Очистка ineligibleTiers в camelCase (Google API) и snake_case (на случай вариаций)

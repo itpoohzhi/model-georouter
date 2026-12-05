@@ -756,12 +756,19 @@ def test_cloudcode_wants_transform() -> None:
     head_500 = ResponseHead("HTTP/1.1", 500, "Internal Server Error", [("Content-Type", "application/json")])
 
     assert CLOUDCODE.wants_transform(route_assist, head_200) is True
-    assert CLOUDCODE.wants_transform(route_assist, head_403) is False
+    assert CLOUDCODE.wants_transform(route_assist, head_403) is True
     assert CLOUDCODE.wants_transform(route_assist, head_500) is False
 
     route_other = CLOUDCODE.route("/cloudcode/v1/models")
     assert route_other is not None
     assert CLOUDCODE.wants_transform(route_other, head_200) is False
+    assert CLOUDCODE.wants_transform(route_other, head_403) is False
+
+    route_onboard = CLOUDCODE.route("/cloudcode/v1internal:onboardUser")
+    assert route_onboard is not None
+    assert CLOUDCODE.wants_transform(route_onboard, head_200) is True
+    assert CLOUDCODE.wants_transform(route_onboard, head_403) is True
+    assert CLOUDCODE.wants_transform(route_onboard, head_500) is False
 
 
 def test_cloudcode_transform_response_strips_unsupported_location() -> None:
@@ -846,6 +853,93 @@ def test_cloudcode_transform_response_handles_gzip() -> None:
     assert new_head.get("content-length") == str(len(new_body))
 
 
+def _cloudcode_head_403() -> ResponseHead:
+    """Заголовки гео-403 с полями, которые синтетический ответ обязан заменить или удалить."""
+    return ResponseHead(
+        "HTTP/1.1",
+        403,
+        "Forbidden",
+        [
+            ("Content-Type", "application/json"),
+            ("Content-Length", "999"),
+            ("Transfer-Encoding", "chunked"),
+            ("Content-Encoding", "gzip"),
+        ],
+    )
+
+
+def test_cloudcode_geo_403_load_code_assist_is_replaced_with_synthetic_200() -> None:
+    """Гео-403 на loadCodeAssist подменяется 200 с standard-tier и пустым ineligibleTiers."""
+    route = CLOUDCODE.route("/cloudcode/v1internal:loadCodeAssist")
+    assert route is not None
+    error_body: dict[str, object] = {
+        "error": {
+            "code": 403,
+            "message": "Gemini Code Assist is not available in your location",
+            "status": "PERMISSION_DENIED",
+        }
+    }
+    new_head, new_body = CLOUDCODE.transform_response(
+        route, _cloudcode_head_403(), json.dumps(error_body).encode("utf-8")
+    )
+
+    assert new_head.status == 200
+    assert new_head.reason == "OK"
+    transformed = _load(new_body)
+    allowed = transformed["allowedTiers"]
+    assert isinstance(allowed, list)
+    assert [tier["id"] for tier in allowed] == ["standard-tier"]
+    assert transformed["ineligibleTiers"] == []
+    assert new_head.get("content-length") == str(len(new_body))
+    assert new_head.get("transfer-encoding") is None
+    assert new_head.get("content-encoding") is None
+    assert new_head.get("content-type") == "application/json"
+
+
+def test_cloudcode_geo_403_onboard_user_is_replaced_with_done_response() -> None:
+    """Гео-403 на onboardUser подменяется завершённой операцией с default-cli-project."""
+    route = CLOUDCODE.route("/cloudcode/v1internal:onboardUser")
+    assert route is not None
+    error_body: dict[str, object] = {
+        "error": {"code": 403, "message": "denied", "details": [{"reason": "UNSUPPORTED_LOCATION"}]}
+    }
+    new_head, new_body = CLOUDCODE.transform_response(
+        route, _cloudcode_head_403(), json.dumps(error_body).encode("utf-8")
+    )
+
+    assert new_head.status == 200
+    assert new_head.reason == "OK"
+    transformed = _load(new_body)
+    assert transformed["done"] is True
+    response = transformed["response"]
+    assert isinstance(response, dict)
+    assert response["cloudaicompanionProject"]["id"] == "default-cli-project"
+    assert new_head.get("content-length") == str(len(new_body))
+    assert new_head.get("transfer-encoding") is None
+    assert new_head.get("content-encoding") is None
+
+
+def test_cloudcode_geo_403_fail_safe_returns_original() -> None:
+    """Не-гео 403, невалидный JSON и не-dict error возвращаются без изменений (fail-safe)."""
+    bodies = [
+        json.dumps({"error": {"code": 403, "status": "PAYMENT_REQUIRED", "message": "pay"}}).encode("utf-8"),
+        json.dumps({"error": {"code": 403}}).encode("utf-8"),
+        b"not a valid json {{",
+        json.dumps({"error": "not available in your location"}).encode("utf-8"),
+        json.dumps(["UNSUPPORTED_LOCATION"]).encode("utf-8"),
+        json.dumps({"message": "UNSUPPORTED_LOCATION"}).encode("utf-8"),
+    ]
+    for path in ("/cloudcode/v1internal:loadCodeAssist", "/cloudcode/v1internal:onboardUser"):
+        route = CLOUDCODE.route(path)
+        assert route is not None
+        for body in bodies:
+            head = _cloudcode_head_403()
+            new_head, new_body = CLOUDCODE.transform_response(route, head, body)
+            assert new_body == body
+            assert new_head == head
+            assert new_head.status == 403
+
+
 def test_cloudcode_bridge_end_to_end(track: Track, start_bridge: StartBridge) -> None:
     google_payload: dict[str, object] = {
         "currentTier": {"id": "standard-tier"},
@@ -881,18 +975,38 @@ def test_cloudcode_bridge_end_to_end(track: Track, start_bridge: StartBridge) ->
     assert response.headers["content-length"] == str(len(response.body))
 
 
-def test_cloudcode_transform_response_requires_tier() -> None:
-    """Без currentTier и без paidTier ineligibleTiers НЕ удаляются (RW-002)."""
+def test_cloudcode_transform_response_strips_location_without_tier() -> None:
+    """Без currentTier и paidTier гео-запись всё равно снимается: иначе аккаунт без выданного
+    тарифа не доходит до онбординга и падает на «not available in your location» (RW-002)."""
     route = CLOUDCODE.route("/cloudcode/v1internal:loadCodeAssist")
     assert route is not None
     head = ResponseHead("HTTP/1.1", 200, "OK", [("Content-Type", "application/json")])
     original: dict[str, object] = {
+        "allowedTiers": [{"id": "standard-tier"}],
         "ineligibleTiers": [{"reasonCode": "UNSUPPORTED_LOCATION", "tierId": "free-tier"}],
     }
     body = json.dumps(original).encode("utf-8")
     new_head, new_body = CLOUDCODE.transform_response(route, head, body)
-    assert new_body == body
-    assert new_head == head
+    transformed = _load(new_body)
+    assert transformed["ineligibleTiers"] == []
+    assert transformed["allowedTiers"] == [{"id": "standard-tier"}]
+    assert new_head.get("content-length") == str(len(new_body))
+
+
+def test_cloudcode_transform_response_keeps_other_reasons_without_tier() -> None:
+    """Без tier снимается только гео-запись, прочие причины остаются."""
+    route = CLOUDCODE.route("/cloudcode/v1internal:loadCodeAssist")
+    assert route is not None
+    head = ResponseHead("HTTP/1.1", 200, "OK", [("Content-Type", "application/json")])
+    original: dict[str, object] = {
+        "ineligibleTiers": [
+            {"reasonCode": "UNSUPPORTED_LOCATION", "tierId": "free-tier"},
+            {"reasonCode": "PAYMENT_REQUIRED", "tierId": "premium-tier"},
+        ],
+    }
+    body = json.dumps(original).encode("utf-8")
+    _new_head, new_body = CLOUDCODE.transform_response(route, head, body)
+    assert _load(new_body)["ineligibleTiers"] == [{"reasonCode": "PAYMENT_REQUIRED", "tierId": "premium-tier"}]
 
 
 def test_cloudcode_transform_response_handles_corrupt_gzip() -> None:
