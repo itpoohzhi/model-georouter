@@ -163,9 +163,10 @@ class ProxyHealthFSM:
                     rec.state = ProxyNodeState.PENALIZED
 
     def bounded_timeouts(self, settings: EgressSettings, pool_size: int) -> tuple[float, int]:
-        """Ограничивает setup-таймаут попытки и число попыток на операцию (<=2)."""
+        """Ограничивает setup-таймаут попытки и число попыток на пул (минимум до размера пула)."""
         if not self.policy.enabled or pool_size < self.policy.min_pool_for_keep_alive:
             return settings.connect_timeout, settings.retries
         cap_timeout = min(settings.connect_timeout, self.policy.setup_cap_s)
-        cap_retries = min(settings.retries, max(0, self.policy.max_attempts - 1))
+        attempts_cap = max(self.policy.max_attempts, pool_size)
+        cap_retries = min(settings.retries, max(0, attempts_cap - 1))
         return cap_timeout, cap_retries
