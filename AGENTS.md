@@ -1,7 +1,7 @@
 # AGENTS.md — `model-georouter`
 
-- Общий канон агентов: `~/Мой диск/Context/AGENTS.md` (подключается глобально, здесь не дублируется).
-- Стек-профиль AI-SDLC: `~/Мой диск/skils/ai-sdlc/python/aisdlc-gcge` (`required_skills`: `cel`, `ai-sdlc`, `teamlead-gate`, `orchestrate-coder-reviewer-summarizer`, `answer-review-loop`, `panel-backends`, `parallel-clones`).
+- Общий канон агентов: `~/work/ai_harness/agent-canon/AGENTS.md` (подключается глобально, здесь не дублируется).
+- Стек-профиль AI-SDLC: `~/work/ai_harness/skils/ai-sdlc/python/aisdlc-gcge` (`required_skills`: `cel`, `ai-sdlc`, `teamlead-gate`, `orchestrate-coder-reviewer-summarizer`, `answer-review-loop`, `panel-backends`, `parallel-clones`).
 
 ## Стек и архитектура
 
