@@ -104,3 +104,32 @@ def test_has_available_single_proxy_keeps_fast_fail() -> None:
 
     fsm.record_failure(ep.raw, 30.0, pool_size=1)
     assert fsm.has_available([ep]) is False
+
+
+def test_three_proxy_pool_retries_all_healthy_proxies_before_failing(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [10.0]
+    mgr = ProxyPoolManager(clock=lambda: now[0], health_policy=ProxyHealthPolicy(enabled=True))
+    pool = PoolConfig(
+        name="route-ai-group",
+        type="http_connect",
+        strategy="first_available",
+        proxies=("http://127.0.0.1:9001", "http://127.0.0.1:9002", "http://127.0.0.1:9003"),
+    )
+    tried_ports: list[int] = []
+
+    def fake_open(_pool: PoolConfig, endpoint: ProxyEndpoint | None, _host: str, _port: int, _deadline: float):
+        assert endpoint is not None
+        tried_ports.append(endpoint.port)
+        if endpoint.port in (9001, 9002):
+            raise OSError("connection refused")
+
+        class _DummySock:
+            def settimeout(self, _v: object) -> None:
+                pass
+
+        return _DummySock()
+
+    monkeypatch.setattr(mgr, "_open", fake_open)
+    sock = mgr.connect(pool, "example.com", 443, EgressSettings(3.0, 30.0, 2, 30.0))
+    assert sock is not None
+    assert tried_ports == [9001, 9002, 9003]
