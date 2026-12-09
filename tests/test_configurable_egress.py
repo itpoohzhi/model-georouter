@@ -86,7 +86,7 @@ def test_cloudcode_license_403_skips_any_403_fallback(
             upstreams={"cloudcode-pa": {"host": LOCALHOST, "port": direct.port, "use_tls": False}},
             geo_fallback_pool="fallback",
             failover=True,
-            server={"geo_fallback_on_any_403": True},
+            server={"geo_fallback_on_any_403": True, "total_egress_deadline": 60.0, "headers_timeout": 60.0},
         )
     )
     bridge.prime_replay_tokens(10)
@@ -103,7 +103,12 @@ LICENSE_BODY = b'{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Yo
 
 
 @pytest.mark.parametrize(
-    ("fails", "expected_status", "expected_body", "retries"), [(2, 200, b"ok", 2), (5, 403, LICENSE_BODY, 2)]
+    ("fails", "expected_status", "expected_body", "retries"),
+    [
+        (2, 200, b"ok", 2),
+        (LICENSE_403_RETRIES, 200, b"ok", LICENSE_403_RETRIES),
+        (LICENSE_403_RETRIES + 2, 403, LICENSE_BODY, LICENSE_403_RETRIES),
+    ],
 )
 def test_cloudcode_license_403_is_retried_on_generation_path(
     track, start_bridge, fails, expected_status, expected_body, retries
@@ -129,7 +134,7 @@ def test_cloudcode_license_403_is_retried_on_generation_path(
             upstreams={"cloudcode-pa": {"host": LOCALHOST, "port": direct.port, "use_tls": False}},
             geo_fallback_pool="fallback",
             failover=True,
-            server={"geo_fallback_on_any_403": True},
+            server={"geo_fallback_on_any_403": True, "total_egress_deadline": 60.0, "headers_timeout": 60.0},
         )
     )
     bridge.prime_replay_tokens(10)

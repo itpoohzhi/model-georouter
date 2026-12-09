@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import re
 import secrets
 import select
@@ -99,8 +100,10 @@ OVERLOADED_503 = (
 SKIPPED_REQUEST_HEADERS = frozenset({"host", "accept-encoding", "content-length", "expect"})
 _REPLAY_FLAGS = {"header_timeout": "timed_out", "protocol_error": "protocol_error"}
 _REQ_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
-LICENSE_403_RETRIES = 2
-LICENSE_403_RETRY_DELAY_S = 0.4
+LICENSE_403_RETRIES = 5
+# Замеры всплесков 10.12: отказы идут сериями по несколько секунд при высокой параллельности,
+# поэтому паузы растут экспоненциально, с джиттером (суммарно около 9 с).
+LICENSE_403_RETRY_DELAYS_S: tuple[float, ...] = (0.3, 0.6, 1.2, 2.4, 4.2)
 _GENERATION_PATH_MARKERS = (":streamGenerateContent", ":generateContent")
 
 
@@ -109,9 +112,13 @@ def _is_generation_path(path: str) -> bool:
     return any(marker in path for marker in _GENERATION_PATH_MARKERS)
 
 
-def sleep_license_retry() -> None:
-    """Пауза перед повтором после лицензионного 403 (всплеск отказов гаснет за доли секунды)."""
-    time.sleep(LICENSE_403_RETRY_DELAY_S)
+def sleep_license_retry(attempt: int) -> None:
+    """Пауза перед повтором после лицензионного 403: экспонента из таблицы плюс джиттер ±20 %.
+
+    Джиттер разводит повторы параллельных запросов, иначе они снова бьют в тот же всплеск.
+    """
+    base = LICENSE_403_RETRY_DELAYS_S[min(attempt, len(LICENSE_403_RETRY_DELAYS_S) - 1)]
+    time.sleep(base * random.uniform(0.8, 1.2))
 
 
 def _resolve_request_id(raw: str | None) -> str:
@@ -729,7 +736,7 @@ class _Handler(socketserver.BaseRequestHandler):
                         try:
                             self._attempt(pool_name, replay_pool, ticket.deadline, probe=probe)
                         except _LicenseRetry:
-                            sleep_license_retry()
+                            sleep_license_retry(LICENSE_403_RETRIES - self.license_retries_left - 1)
                             probe = ""
                             continue
                         break
@@ -953,6 +960,9 @@ class _Handler(socketserver.BaseRequestHandler):
             ):
                 license_403 = True
                 srv.metrics.incr("classified_403_license")
+                # Лицензионный 403 — состояние аккаунта, а не выходного узла: не копим ему отказы
+                # в брейкер, иначе всплеск открывает пул и каскадом валит остальные пути в 503.
+                breaker.record_success()
             if collector.truncated or (collector.full and not framing.complete):
                 srv.metrics.incr("classified_403_truncated")
                 LOGGER.warning("403 body exceeds %d bytes: signatures beyond it are not checked", DIAGNOSTIC_BODY_LIMIT)
