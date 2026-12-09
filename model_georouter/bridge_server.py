@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 from . import SERVICE_NAME, SERVICE_NAME_ALIASES, __version__, config_guard, egress_admission, egress_hedge
 from ._typing import override
-from .adapters import AdapterRegistry, AdapterRoute, AdminAdapter
+from .adapters import AdapterRegistry, AdapterRoute, AdminAdapter, ClientAdapter
 from .config import BridgeConfig, ConfigManager, PoolConfig, ServerConfig, UpstreamConfig
 from .egress_policy_helpers import (
     bounded_max_attempts,
@@ -398,6 +398,14 @@ def _is_direct(pool: PoolConfig) -> bool:
 
 _BREAKERS: dict[str, RouteCircuitBreaker] = {}
 _BREAKER_LOCK = threading.Lock()
+
+
+def _is_license_403(adapter: ClientAdapter | None, path: str, body: bytes, encoding: str | None) -> bool:
+    """Лицензионный 403 по предикату адаптера; адаптер без метода сохраняет прежнее поведение (`False`)."""
+    check = getattr(adapter, "is_license_403", None)
+    if check is None:
+        return False
+    return bool(check(path, body, encoding))
 
 
 def _breaker(route_id: str, pool: str = "", cfg: ServerConfig | None = None) -> RouteCircuitBreaker:
@@ -886,7 +894,12 @@ class _Handler(socketserver.BaseRequestHandler):
             self._read_buffered_body(
                 up, framing_for_response(req.method, status, head.headers, body.extend), rest, cfg.body_timeout
             )
-            return self._send_transformed_response(*adapter.transform_response(route, head, bytes(body)))
+            raw = bytes(body)
+            if head.status == 403 and _is_license_403(
+                adapter, getattr(self, "path", "") or route.path, raw, head.get("content-encoding")
+            ):
+                srv.metrics.incr("classified_403_license")
+            return self._send_transformed_response(*adapter.transform_response(route, head, raw))
         if getattr(self, "_meta_key", None) is not None:
             body = bytearray()
             self._read_buffered_body(
@@ -897,18 +910,24 @@ class _Handler(socketserver.BaseRequestHandler):
             self._meta_key = None
             return self._send_transformed_response(head, raw)
         framing = framing_for_response(req.method, status, head.headers)
-        initial, initial_fed, region = rest, False, False
+        initial, initial_fed, region, license_403 = rest, False, False, False
         if head.status == 403:
             collector = BoundedCollector(DIAGNOSTIC_BODY_LIMIT)
             framing = framing_for_response(req.method, head.status, head.headers, collector.add)
             initial, initial_fed = self._read_diagnostic(up, framing, collector, rest, cfg.body_timeout), True
-            result = runtime.classifier.classify(403, bytes(collector.data), head.get("content-encoding"))
+            raw = bytes(collector.data)
+            result = runtime.classifier.classify(403, raw, head.get("content-encoding"))
             srv.metrics.incr("classified_403_region" if result.is_region_error else "classified_403_plain")
             region = result.is_region_error
+            if not region and _is_license_403(
+                adapter, getattr(self, "path", "") or route.path, raw, head.get("content-encoding")
+            ):
+                license_403 = True
+                srv.metrics.incr("classified_403_license")
             if collector.truncated or (collector.full and not framing.complete):
                 srv.metrics.incr("classified_403_truncated")
                 LOGGER.warning("403 body exceeds %d bytes: signatures beyond it are not checked", DIAGNOSTIC_BODY_LIMIT)
-        replay_403 = region or (head.status == 403 and cfg.geo_fallback_on_any_403)
+        replay_403 = region or (head.status == 403 and cfg.geo_fallback_on_any_403 and not license_403)
         if replay and not ok and self._live_replay_allowed(head.status, replay_403):
             raise _ReplayRequested(verified_region=region if head.status == 403 else True)
         self._relay(up, head, framing, initial, initial_fed)
