@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
 
+from .egress_policy_helpers import DEFAULT_MAX_ATTEMPTS_PER_OP, DEFAULT_SETUP_CAP_S
+
 if TYPE_CHECKING:
     from .proxy_pool import EgressSettings, ProxyEndpoint
 
@@ -32,8 +34,8 @@ class ProxyHealthPolicy:
     enabled: bool = True
     min_pool_for_keep_alive: int = 2
     max_cooldown_s: float = 120.0
-    setup_cap_s: float = 2.5
-    max_attempts: int = 2
+    setup_cap_s: float = DEFAULT_SETUP_CAP_S
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS_PER_OP
     jitter_low: float = 0.9
     jitter_high: float = 1.1
 
@@ -166,7 +168,13 @@ class ProxyHealthFSM:
         """Ограничивает setup-таймаут попытки и число попыток на пул (минимум до размера пула)."""
         if not self.policy.enabled or pool_size < self.policy.min_pool_for_keep_alive:
             return settings.connect_timeout, settings.retries
-        cap_timeout = min(settings.connect_timeout, self.policy.setup_cap_s)
-        attempts_cap = max(self.policy.max_attempts, pool_size)
+        setup_cap = (
+            settings.setup_timeout_cap_s if settings.setup_timeout_cap_s is not None else self.policy.setup_cap_s
+        )
+        max_attempts = (
+            settings.max_attempts_per_op if settings.max_attempts_per_op is not None else self.policy.max_attempts
+        )
+        cap_timeout = min(settings.connect_timeout, setup_cap)
+        attempts_cap = max(max_attempts, pool_size)
         cap_retries = min(settings.retries, max(0, attempts_cap - 1))
         return cap_timeout, cap_retries

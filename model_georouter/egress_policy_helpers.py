@@ -1,4 +1,4 @@
-"""Хелперы ограничения попыток и переиспользования RouteCircuitBreaker без правки transport_failover.py."""
+"""Хелперы ограничения попыток и настройки RouteCircuitBreaker."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ def build_route_breaker(route_id: str, failure_threshold: int = 3, cooldown_tick
 def bounded_setup_timeout(
     remaining_s: float, connect_timeout_s: float, *, max_setup_s: float = DEFAULT_SETUP_CAP_S
 ) -> float:
-    """Ограничивает T_setup одной попытки <= 2.5s (с учётом оставшегося дедлайна)."""
+    """Ограничивает T_setup одной попытки заданным потолком и оставшимся дедлайном."""
     if not breaker_floor_enabled():
         return max(0.01, min(remaining_s, connect_timeout_s))
     return max(0.01, min(remaining_s, connect_timeout_s, max_setup_s))

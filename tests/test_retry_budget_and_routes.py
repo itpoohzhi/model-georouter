@@ -17,6 +17,7 @@ from model_georouter.bridge_server import (
 from model_georouter.bridge_server import (
     _Handler as Handler,  # pyright: ignore[reportPrivateUsage] — намеренный unit-probe обработчика
 )
+from model_georouter.config import ServerConfig
 from model_georouter.http_wire import ResponseHead, parse_request_head
 from model_georouter.model_router import BodyInspector
 from model_georouter.proxy_pool import ProxyEndpoint, ProxyPoolManager
@@ -88,7 +89,7 @@ def _diagnostic_metrics(body: bytes) -> dict[str, int]:
         handler.status, handler.committed, handler.outcome, handler.bytes_sent = 0, False, "-", 0
         object.__setattr__(handler, "pool_name", "direct")
         object.__setattr__(handler, "retry_allowed", False)
-        snapshot = SimpleNamespace(server=SimpleNamespace(body_timeout=0.2, inactivity_timeout=0.2))
+        snapshot = SimpleNamespace(server=ServerConfig("127.0.0.1", 0, body_timeout=0.2, inactivity_timeout=0.2))
 
         def no_result(*_args: object) -> None:
             return None

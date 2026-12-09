@@ -148,6 +148,13 @@ class RouteCircuitBreaker:
     def half_open_inflight(self) -> int:
         return self._half_open_inflight
 
+    def update_limits(self, failure_threshold: int, cooldown_ticks: int) -> None:
+        """Атомарно обновляет лимиты, сохраняя отказы, открытые контуры и текущую пробу."""
+        if failure_threshold < 1 or cooldown_ticks < 0:
+            raise ValueError("threshold>=1, cooldown>=0")
+        with self._lock:
+            self.failure_threshold, self.cooldown_ticks = failure_threshold, cooldown_ticks
+
     def scope(self, scope: HealthScope) -> tuple[int, int | None]:
         state = self._scopes[scope]
         return state.failures, state.opened_at
