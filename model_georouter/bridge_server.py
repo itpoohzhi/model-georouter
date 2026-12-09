@@ -18,11 +18,12 @@ from urllib.parse import urlsplit
 from . import SERVICE_NAME, SERVICE_NAME_ALIASES, __version__, config_guard, egress_admission, egress_hedge
 from ._typing import override
 from .adapters import AdapterRegistry, AdapterRoute, AdminAdapter
-from .config import BridgeConfig, ConfigManager, PoolConfig, UpstreamConfig
+from .config import BridgeConfig, ConfigManager, PoolConfig, ServerConfig, UpstreamConfig
 from .egress_policy_helpers import (
     bounded_max_attempts,
     bounded_setup_timeout,
     build_route_breaker,
+    floor_breaker_params,
     should_reject_breaker_floor,
 )
 from .error_handler import ErrorHandler, json_response_bytes
@@ -217,7 +218,11 @@ class _Runtime:
 
 
 class _ReplayRequested(Exception):
-    """Внутренний сигнал: прямой маршрут получил подтверждённый RegionError."""
+    """Внутренний сигнал реплея с признаком записи прежнего маршрута в геокэш."""
+
+    def __init__(self, *, verified_region: bool = True) -> None:
+        super().__init__()
+        self.verified_region = verified_region
 
 
 class _WorkerThreads(list[threading.Thread]):
@@ -395,11 +400,20 @@ _BREAKERS: dict[str, RouteCircuitBreaker] = {}
 _BREAKER_LOCK = threading.Lock()
 
 
-def _breaker(route_id: str, pool: str = "") -> RouteCircuitBreaker:
+def _breaker(route_id: str, pool: str = "", cfg: ServerConfig | None = None) -> RouteCircuitBreaker:
     """F-003: живой breaker на пару (upstream, pool); пустой pool — legacy-ключ route_id."""
     key = f"{pool}:{route_id}" if pool else route_id
     with _BREAKER_LOCK:
-        return _BREAKERS.setdefault(key, build_route_breaker(key))
+        breaker = _BREAKERS.get(key)
+        if breaker is None:
+            if cfg is None:
+                breaker = build_route_breaker(key)
+            else:
+                breaker = build_route_breaker(key, cfg.breaker_failure_threshold, cfg.breaker_cooldown_ticks)
+            _BREAKERS[key] = breaker
+        elif cfg is not None:
+            breaker.update_limits(*floor_breaker_params(cfg.breaker_failure_threshold, cfg.breaker_cooldown_ticks))
+        return breaker
 
 
 _CLAUDE_MODEL_PREFIXES = ("claude-", "anthropic/")
@@ -666,10 +680,10 @@ class _Handler(socketserver.BaseRequestHandler):
                 srv.metrics.incr("geo_cache_hits")
             upstream, fallback, now_tick = up_cfg, snapshot.geo_fallback_pool, int(time.monotonic())
             replay_pool = fallback if (fallback and fallback != decision.pool and _is_direct(snapshot.pools[decision.pool]) and self.retry_allowed and snapshot.failover.enabled) else ""  # fmt: skip
-            probe = decision.pool if _breaker(route.upstream, decision.pool).try_acquire(now_tick) else ""
+            probe = decision.pool if _breaker(route.upstream, decision.pool, cfg).try_acquire(now_tick) else ""
             pool_name, replay_pool = (decision.pool, replay_pool) if probe or not replay_pool else (replay_pool, "")
             if should_reject_breaker_floor(
-                bool(probe), pool_name, decision.pool, _breaker(route.upstream, pool_name), now_tick
+                bool(probe), pool_name, decision.pool, _breaker(route.upstream, pool_name, cfg), now_tick
             ):
                 return self._respond_json(
                     sock, 503, {"error": {"message": "route circuit breaker open", "type": "route_unavailable"}}
@@ -682,11 +696,12 @@ class _Handler(socketserver.BaseRequestHandler):
                 with srv.admission.admit(pool_name, path, deadline=deadline, is_stream=inspector.stream) as ticket:
                     _ = srv.config_manager.retry_budget.mint_on_admitted_primary()
                     self._attempt(pool_name, replay_pool, ticket.deadline, probe=probe)
-            except _ReplayRequested:
-                srv.geo_cache.mark_blocked(route.upstream, self.model, cfg.geo_cache_ttl_seconds)
+            except _ReplayRequested as exc:
+                if exc.verified_region:
+                    srv.geo_cache.mark_blocked(route.upstream, self.model, cfg.geo_cache_ttl_seconds)
                 srv.metrics.incr("replays")
                 self.replayed = True
-                self._attempt(fallback, "", deadline, False, fallback if _breaker(route.upstream, fallback).try_acquire(now_tick) else "")  # fmt: skip
+                self._attempt(fallback, "", deadline, False, fallback if _breaker(route.upstream, fallback, cfg).try_acquire(now_tick) else "")  # fmt: skip
         finally:
             if getattr(self, "_meta_key", None) is not None:
                 srv.metadata_cache.complete(self._meta_key, 502, (), b"")
@@ -759,7 +774,7 @@ class _Handler(socketserver.BaseRequestHandler):
                     srv.proxy_manager.ensure_available(pool)  # circuit breaker: до слота, за доли миллисекунды
                 except AllProxiesPenalizedError as exc:
                     event = self._attempt_event(exc, deadline, None)
-                    _breaker(route.upstream, pool_name).record_failure(int(time.monotonic()))
+                    _breaker(route.upstream, pool_name, cfg).record_failure(int(time.monotonic()))
                     state = transition(state, event)
                     if state.next_pool and self._live_replay_allowed(0, False, event.kind):
                         return self._attempt(state.next_pool, "", deadline, False)
@@ -777,7 +792,7 @@ class _Handler(socketserver.BaseRequestHandler):
                 )
             except (AllProxiesPenalizedError, EgressConnectError, UpstreamTimeoutError, UpstreamProtocolError) as exc:
                 event = self._attempt_event(exc, deadline, self._last_proxy_endpoint)
-                _breaker(route.upstream, pool_name).record_failure(int(time.monotonic()))
+                _breaker(route.upstream, pool_name, cfg).record_failure(int(time.monotonic()))
                 state = transition(state, event)
                 if self._last_proxy_endpoint is not None and state.should_penalize:
                     srv.proxy_manager.penalize(self._last_proxy_endpoint, cfg.proxy_fail_penalty_seconds)
@@ -792,7 +807,7 @@ class _Handler(socketserver.BaseRequestHandler):
             close_quietly(up)
             if lease is not None:
                 lease.release()
-            if probe: _breaker(route.upstream, probe).release_probe(self._attempt_ok, int(time.monotonic()))  # fmt: skip
+            if probe: _breaker(route.upstream, probe, cfg).release_probe(self._attempt_ok, int(time.monotonic()))  # fmt: skip
 
     @staticmethod
     def _read_buffered_body(up: socket.socket, framing: Framing, rest: bytes, timeout: float) -> None:
@@ -847,7 +862,7 @@ class _Handler(socketserver.BaseRequestHandler):
         if kind: facts[_REPLAY_FLAGS.get(kind, "connect_error")] = True  # fmt: skip
         if not evaluate_replay_for_endpoint(facts)["replay_allowed"]:
             return False
-        if not _breaker(route.upstream, self.pool_name).allows(int(time.monotonic())):
+        if not _breaker(route.upstream, self.pool_name, snapshot.server).allows(int(time.monotonic())):
             return False
         return consume_live_retry(
             dict(req.headers),
@@ -862,7 +877,7 @@ class _Handler(socketserver.BaseRequestHandler):
         srv, cfg = self._bridge, snapshot.server
         adapter = runtime.registry.get(route.adapter)
         ok, status = 200 <= head.status < 300, head.status
-        self._attempt_ok, breaker = ok, _breaker(route.upstream, self.pool_name)
+        self._attempt_ok, breaker = ok, _breaker(route.upstream, self.pool_name, snapshot.server)
         if ok:
             breaker.record_success()
         else: breaker.record_failure(int(time.monotonic()), client_validation=400 <= status < 500 and status not in (403, 429))  # fmt: skip
@@ -893,16 +908,20 @@ class _Handler(socketserver.BaseRequestHandler):
             if collector.truncated or (collector.full and not framing.complete):
                 srv.metrics.incr("classified_403_truncated")
                 LOGGER.warning("403 body exceeds %d bytes: signatures beyond it are not checked", DIAGNOSTIC_BODY_LIMIT)
-        if replay and not ok and self._live_replay_allowed(head.status, region):
-            raise _ReplayRequested
+        replay_403 = region or (head.status == 403 and cfg.geo_fallback_on_any_403)
+        if replay and not ok and self._live_replay_allowed(head.status, replay_403):
+            raise _ReplayRequested(verified_region=region if head.status == 403 else True)
         self._relay(up, head, framing, initial, initial_fed)
 
     def _connect_upstream(self, pool: PoolConfig, up: UpstreamConfig, dl: EgressDeadline, single: bool = False) -> socket.socket:  # fmt: skip
-        s = EgressSettings.from_server(self._ctx[1].server)
+        cfg = self._ctx[1].server
+        s = EgressSettings.from_server(cfg)
         bounded = replace(
             s,
-            connect_timeout=bounded_setup_timeout(max(0.1, dl.remaining()), s.connect_timeout),
-            retries=bounded_max_attempts(s.retries),
+            connect_timeout=bounded_setup_timeout(
+                max(0.1, dl.remaining()), s.connect_timeout, max_setup_s=cfg.setup_timeout_cap_s
+            ),
+            retries=bounded_max_attempts(s.retries, cap=cfg.max_attempts_per_op),
         )
         return self._bridge.egress.connect(
             pool, (up.host, up.port), bounded, handler=(self, dl, EgressTimeoutError), up=up, single=single

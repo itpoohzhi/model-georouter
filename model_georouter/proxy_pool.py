@@ -81,6 +81,8 @@ class EgressSettings:
     retry_backoff_factor: float = 2.0
     retry_max_sleep_seconds: float = 3.0
     single_pool_max_retries: int | None = None
+    setup_timeout_cap_s: float | None = None
+    max_attempts_per_op: int | None = None
 
     @classmethod
     def from_server(cls, server: ServerConfig) -> EgressSettings:
@@ -93,6 +95,8 @@ class EgressSettings:
             server.retry_backoff_factor,
             server.retry_max_sleep_seconds,
             server.single_pool_max_retries,
+            server.setup_timeout_cap_s,
+            server.max_attempts_per_op,
         )
 
 

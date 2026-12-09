@@ -17,6 +17,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import cast
 
+from .egress_policy_helpers import DEFAULT_MAX_ATTEMPTS_PER_OP, DEFAULT_SETUP_CAP_S
 from .errors import ConfigError
 from .logging_utils import get_logger
 from .proxy_pool import parse_proxy_url
@@ -49,6 +50,7 @@ PROXY_SCHEMES = {"http_connect": {"http"}, "socks5": {"socks5", "socks5h"}}
 DEFAULT_GEO_SIGNATURES = (
     "RegionError",
     "not available in your region",
+    "not available in your country",
     "country not supported",
     "location not supported",
     "geoblocked",
@@ -107,6 +109,11 @@ class ServerConfig:
     client_timeout_s: object = None
     hedged_connect_enabled: bool = False
     admission_wait_s: float = 0.0
+    setup_timeout_cap_s: float = DEFAULT_SETUP_CAP_S
+    max_attempts_per_op: int = DEFAULT_MAX_ATTEMPTS_PER_OP
+    breaker_failure_threshold: int = 3
+    breaker_cooldown_ticks: int = 10
+    geo_fallback_on_any_403: bool = False
 
 
 @dataclass(frozen=True)
@@ -349,6 +356,11 @@ def _parse_server(section: Mapping[str, object]) -> ServerConfig:
         client_timeout_s=section.get("client_timeout_s"),
         hedged_connect_enabled=_boolean(section, "hedged_connect_enabled", d.hedged_connect_enabled, path),
         admission_wait_s=_non_negative_number(section, "admission_wait_s", d.admission_wait_s, path),
+        setup_timeout_cap_s=_positive_number(section, "setup_timeout_cap_s", d.setup_timeout_cap_s, path),
+        max_attempts_per_op=_integer(section, "max_attempts_per_op", d.max_attempts_per_op, path, 1),
+        breaker_failure_threshold=_integer(section, "breaker_failure_threshold", d.breaker_failure_threshold, path, 1),
+        breaker_cooldown_ticks=_integer(section, "breaker_cooldown_ticks", d.breaker_cooldown_ticks, path, 1),
+        geo_fallback_on_any_403=_boolean(section, "geo_fallback_on_any_403", d.geo_fallback_on_any_403, path),
     )
 
 
