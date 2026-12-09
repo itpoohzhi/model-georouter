@@ -1,5 +1,8 @@
 """Слой 5: валидация JSON-конфигурации (по config-schema.json) и атомарный hot-reload."""
 
+# Цикл с proxy_pool замыкается только импортом типов под TYPE_CHECKING, не в рантайме.
+# pyright: reportImportCycles=false
+
 from __future__ import annotations
 
 import json
@@ -7,21 +10,26 @@ import math
 import re
 import threading
 import time
+from _thread import LockType
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import cast
 
+from .egress_policy_helpers import DEFAULT_MAX_ATTEMPTS_PER_OP, DEFAULT_SETUP_CAP_S
 from .errors import ConfigError
 from .logging_utils import get_logger
 from .proxy_pool import parse_proxy_url
+from .retry_budget import MAX_RETRY_RATIO, MAX_TOTAL_ATTEMPTS, RetryBudgetSpec, TokenBucketRetryBudget
 
 __all__ = [
+    "FORBIDDEN_ROUTE_DE_PORTS",
     "AdapterConfig",
     "BridgeConfig",
     "ConfigError",
     "ConfigManager",
+    "FailoverConfig",
     "PoolConfig",
     "RuleConfig",
     "ServerConfig",
@@ -35,12 +43,14 @@ __all__ = [
 LOGGER = get_logger("model_georouter.config")
 
 LOOPBACK = "127.0.0.1"
+FORBIDDEN_ROUTE_DE_PORTS: frozenset[int] = frozenset({10810, 10820})
 POOL_TYPES = ("direct", "http_connect", "socks5")
 STRATEGIES = ("first_available", "random")
 PROXY_SCHEMES = {"http_connect": {"http"}, "socks5": {"socks5", "socks5h"}}
 DEFAULT_GEO_SIGNATURES = (
     "RegionError",
     "not available in your region",
+    "not available in your country",
     "country not supported",
     "location not supported",
     "geoblocked",
@@ -82,14 +92,28 @@ class ServerConfig:
     body_timeout: float = 30.0
     body_buffer_max_bytes: int = 16777216
     pre_send_retries: int = 1
+    single_pool_max_retries: int = RetryBudgetSpec().single_pool_max_retries
     geo_cache_ttl_seconds: int = 86400
     proxy_fail_penalty_seconds: int = 30
+    penalize_header_timeout_without_alternative: bool = True
     retry_sleep_seconds: float = 0.5
     retry_backoff_factor: float = 2.0
     retry_max_sleep_seconds: float = 3.0
     log_dir: str = field(default_factory=default_log_dir)
     geo_error_signatures: tuple[str, ...] = DEFAULT_GEO_SIGNATURES
     geo_cache_file: str = ""
+    max_inflight_per_backend: object = None
+    max_inflight_long_header: object = None
+    f08_policy: object = None
+    f08_v2_risk_ack: object = None
+    client_timeout_s: object = None
+    hedged_connect_enabled: bool = False
+    admission_wait_s: float = 0.0
+    setup_timeout_cap_s: float = DEFAULT_SETUP_CAP_S
+    max_attempts_per_op: int = DEFAULT_MAX_ATTEMPTS_PER_OP
+    breaker_failure_threshold: int = 3
+    breaker_cooldown_ticks: int = 10
+    geo_fallback_on_any_403: bool = False
 
 
 @dataclass(frozen=True)
@@ -114,6 +138,7 @@ class PoolConfig:
     strategy: str = "first_available"
     remote_dns: bool = True
     proxies: tuple[str, ...] = ()
+    egress_id: object = None
 
 
 @dataclass(frozen=True)
@@ -122,6 +147,26 @@ class RuleConfig:
     match_prefix: tuple[str, ...] = ()
     match_regex: str | None = None
     description: str = ""
+
+
+@dataclass(frozen=True)
+class FailoverConfig:
+    """Failover-бюджет: `capacity = rps_peak * sla_p99_seconds`; без sizing — disabled (fail-closed)."""
+
+    max_total_attempts: int = MAX_TOTAL_ATTEMPTS
+    retry_ratio: float = MAX_RETRY_RATIO
+    rps_peak: float | None = None
+    sla_p99_seconds: float | None = None
+
+    @property
+    def capacity(self) -> float:
+        """Ёмкость token-bucket за окно SLA; `0.0` без полного sizing."""
+        return 0.0 if self.rps_peak is None or self.sla_p99_seconds is None else self.rps_peak * self.sla_p99_seconds
+
+    @property
+    def enabled(self) -> bool:
+        """Failover активен только при полном sizing и положительной ёмкости."""
+        return self.capacity > 0.0
 
 
 @dataclass(frozen=True, eq=False)
@@ -135,6 +180,7 @@ class BridgeConfig:
     rules: tuple[RuleConfig, ...]
     default_pool: str = "direct"
     geo_fallback_pool: str = ""
+    failover: FailoverConfig = field(default_factory=FailoverConfig)
 
 
 DEFAULT_UPSTREAMS = {
@@ -155,13 +201,15 @@ _SERVER_DEFAULTS = ServerConfig(listen=LOOPBACK, port=10830)
 # ───────────────────────────── валидаторы ─────────────────────────────
 
 
-def _mapping(value: Any, path: str) -> Mapping[str, Any]:
+def _mapping(value: object, path: str) -> Mapping[str, object]:
     if not isinstance(value, Mapping):
         raise ConfigError(f"{path}: expected object, got {type(value).__name__}")
-    return value
+    return cast(Mapping[str, object], value)
 
 
-def _integer(section: Mapping[str, Any], key: str, default: int, path: str, minimum: int = 0, maximum=None) -> int:
+def _integer(
+    section: Mapping[str, object], key: str, default: int, path: str, minimum: int = 0, maximum: int | None = None
+) -> int:
     value = section.get(key, default)
     if isinstance(value, bool) or not isinstance(value, int):
         raise ConfigError(f"{path}.{key}: expected integer, got {type(value).__name__}")
@@ -170,7 +218,7 @@ def _integer(section: Mapping[str, Any], key: str, default: int, path: str, mini
     return value
 
 
-def _finite_number(section: Mapping[str, Any], key: str, default: float, path: str, maximum: float | None) -> float:
+def _finite_number(section: Mapping[str, object], key: str, default: float, path: str, maximum: float | None) -> float:
     value = section.get(key, default)
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise ConfigError(f"{path}.{key}: expected number, got {type(value).__name__}")
@@ -186,53 +234,95 @@ def _finite_number(section: Mapping[str, Any], key: str, default: float, path: s
 
 
 def _positive_number(
-    section: Mapping[str, Any], key: str, default: float, path: str, maximum: float | None = None
+    section: Mapping[str, object], key: str, default: float, path: str, maximum: float | None = None
 ) -> float:
-    value = _finite_number(section, key, default, path, maximum)
-    if value <= 0:
+    if (value := _finite_number(section, key, default, path, maximum)) <= 0:
         raise ConfigError(f"{path}.{key}: must be positive")
     return value
 
 
 def _non_negative_number(
-    section: Mapping[str, Any], key: str, default: float, path: str, maximum: float | None = None
+    section: Mapping[str, object], key: str, default: float, path: str, maximum: float | None = None
 ) -> float:
-    value = _finite_number(section, key, default, path, maximum)
-    if value < 0:
+    if (value := _finite_number(section, key, default, path, maximum)) < 0:
         raise ConfigError(f"{path}.{key}: must be non-negative")
     return value
 
 
-def _string(section: Mapping[str, Any], key: str, default: str, path: str) -> str:
+def _string(section: Mapping[str, object], key: str, default: str, path: str) -> str:
     value = section.get(key, default)
     if not isinstance(value, str):
         raise ConfigError(f"{path}.{key}: expected string, got {type(value).__name__}")
     return value
 
 
-def _boolean(section: Mapping[str, Any], key: str, default: bool, path: str) -> bool:
+def _boolean(section: Mapping[str, object], key: str, default: bool, path: str) -> bool:
     value = section.get(key, default)
     if not isinstance(value, bool):
         raise ConfigError(f"{path}.{key}: expected boolean, got {type(value).__name__}")
     return value
 
 
-def _string_list(section: Mapping[str, Any], key: str, default: tuple[str, ...], path: str) -> tuple[str, ...]:
+def _string_list(section: Mapping[str, object], key: str, default: tuple[str, ...], path: str) -> tuple[str, ...]:
     value = section.get(key, list(default))
-    if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
+    if not isinstance(value, list) or not all(isinstance(item, str) and item for item in cast(list[object], value)):
         raise ConfigError(f"{path}.{key}: expected list of non-empty strings")
-    return tuple(value)
+    return tuple(cast(list[str], value))
 
 
-def _parse_server(section: Mapping[str, Any]) -> ServerConfig:
+def _pick(section: Mapping[str, object], *names: str) -> object:
+    """Первое присутствующее значение по списку синонимов ключа."""
+    return next((section[name] for name in names if name in section), None)
+
+
+def _size(value: object) -> float | None:
+    """Положительное конечное число sizing-параметра, иначе `None` (fail-closed)."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def _parse_failover(root: Mapping[str, object]) -> FailoverConfig:
+    """Жёсткие потолки attempts/ratio → `ConfigError`; неполный sizing лишь выключает failover."""
+    merged: dict[str, object] = dict(root)
+    for key in ("server", "failover", "retry_budget"):
+        if isinstance(section := root.get(key), Mapping):
+            merged.update(cast(Mapping[str, object], section))
+    attempts = _pick(merged, "max_total_attempts", "A_max")
+    attempts = MAX_TOTAL_ATTEMPTS if attempts is None else attempts
+    if isinstance(attempts, bool) or not isinstance(attempts, int) or not 1 <= attempts <= MAX_TOTAL_ATTEMPTS:
+        raise ConfigError(
+            f"failover.max_total_attempts: expected integer in [1, {MAX_TOTAL_ATTEMPTS}], got {attempts!r}"
+        )
+    raw_ratio = _pick(merged, "retry_ratio", "retry_budget_pct")
+    raw_ratio = MAX_RETRY_RATIO if raw_ratio is None else raw_ratio
+    if isinstance(raw_ratio, bool) or not isinstance(raw_ratio, int | float) or not math.isfinite(float(raw_ratio)):
+        raise ConfigError(f"failover.retry_ratio: expected finite number, got {raw_ratio!r}")
+    percent = "retry_budget_pct" in merged and "retry_ratio" not in merged
+    ratio = float(raw_ratio) / 100.0 if percent else float(raw_ratio)
+    if not 0.0 <= ratio <= MAX_RETRY_RATIO:
+        raise ConfigError(f"failover.retry_ratio: must be within [0, {MAX_RETRY_RATIO}], got {raw_ratio!r}")
+    rps, sla = (
+        _size(_pick(merged, "rps_peak", "RPS_peak")),
+        _size(_pick(merged, "sla_p99_seconds", "SLA_p99_s", "sla_p99_s")),
+    )
+    complete = rps is not None and sla is not None
+    return FailoverConfig(attempts, ratio, rps if complete else None, sla if complete else None)
+
+
+def _parse_server(section: Mapping[str, object]) -> ServerConfig:
     path, d = "server", _SERVER_DEFAULTS
     for required in ("listen", "port"):
         if required not in section:
             raise ConfigError(f"{path}: missing required key {required!r}")
     listen = _string(section, "listen", d.listen, path)
-    if listen != LOOPBACK:
-        raise ConfigError(f"{path}.listen: must be {LOOPBACK!r} (loopback only)")
+    if listen not in (LOOPBACK, "::1"):
+        raise ConfigError(f"{path}.listen: must be {LOOPBACK!r} or '::1' (loopback only)")
     signatures = _string_list(section, "geo_error_signatures", d.geo_error_signatures, path)
+    penalize = _boolean(
+        section, "penalize_header_timeout_without_alternative", d.penalize_header_timeout_without_alternative, path
+    )
     return ServerConfig(
         listen=listen,
         port=_integer(section, "port", d.port, path, 0, 65535),
@@ -246,75 +336,87 @@ def _parse_server(section: Mapping[str, Any]) -> ServerConfig:
         inactivity_timeout=_positive_number(section, "inactivity_timeout", d.inactivity_timeout, path),
         body_timeout=_positive_number(section, "body_timeout", d.body_timeout, path),
         body_buffer_max_bytes=_integer(section, "body_buffer_max_bytes", d.body_buffer_max_bytes, path, 1),
-        pre_send_retries=_integer(section, "pre_send_retries", d.pre_send_retries, path, 0, maximum=50),
+        pre_send_retries=_integer(section, "pre_send_retries", d.pre_send_retries, path, 0, 50),
+        single_pool_max_retries=_integer(section, "single_pool_max_retries", d.single_pool_max_retries, path, 0, 0),
         geo_cache_ttl_seconds=_integer(section, "geo_cache_ttl_seconds", d.geo_cache_ttl_seconds, path, 1),
-        proxy_fail_penalty_seconds=_integer(
-            section, "proxy_fail_penalty_seconds", d.proxy_fail_penalty_seconds, path, 0
-        ),
-        retry_sleep_seconds=_non_negative_number(
-            section, "retry_sleep_seconds", d.retry_sleep_seconds, path, maximum=30.0
-        ),
-        retry_backoff_factor=_positive_number(
-            section, "retry_backoff_factor", d.retry_backoff_factor, path, maximum=10.0
-        ),
+        proxy_fail_penalty_seconds=_integer(section, "proxy_fail_penalty_seconds", d.proxy_fail_penalty_seconds, path),
+        penalize_header_timeout_without_alternative=penalize,
+        retry_sleep_seconds=_non_negative_number(section, "retry_sleep_seconds", d.retry_sleep_seconds, path, 30.0),
+        retry_backoff_factor=_positive_number(section, "retry_backoff_factor", d.retry_backoff_factor, path, 10.0),
         retry_max_sleep_seconds=_non_negative_number(
-            section, "retry_max_sleep_seconds", d.retry_max_sleep_seconds, path, maximum=60.0
+            section, "retry_max_sleep_seconds", d.retry_max_sleep_seconds, path, 60.0
         ),
         log_dir=_string(section, "log_dir", default_log_dir(), path),
         geo_error_signatures=signatures,
         geo_cache_file=_string(section, "geo_cache_file", d.geo_cache_file, path),
+        max_inflight_per_backend=section.get("max_inflight_per_backend"),
+        max_inflight_long_header=section.get("max_inflight_long_header"),
+        f08_policy=section.get("f08_policy"),
+        f08_v2_risk_ack=section.get("f08_v2_risk_ack"),
+        client_timeout_s=section.get("client_timeout_s"),
+        hedged_connect_enabled=_boolean(section, "hedged_connect_enabled", d.hedged_connect_enabled, path),
+        admission_wait_s=_non_negative_number(section, "admission_wait_s", d.admission_wait_s, path),
+        setup_timeout_cap_s=_positive_number(section, "setup_timeout_cap_s", d.setup_timeout_cap_s, path),
+        max_attempts_per_op=_integer(section, "max_attempts_per_op", d.max_attempts_per_op, path, 1),
+        breaker_failure_threshold=_integer(section, "breaker_failure_threshold", d.breaker_failure_threshold, path, 1),
+        breaker_cooldown_ticks=_integer(section, "breaker_cooldown_ticks", d.breaker_cooldown_ticks, path, 1),
+        geo_fallback_on_any_403=_boolean(section, "geo_fallback_on_any_403", d.geo_fallback_on_any_403, path),
     )
 
 
-def _parse_upstreams(raw: Any) -> dict[str, UpstreamConfig]:
+def _parse_upstreams(raw: object) -> dict[str, UpstreamConfig]:
     upstreams = dict(DEFAULT_UPSTREAMS)
     for name, value in _mapping(raw, "upstreams").items():
         path = f"upstreams.{name}"
         section = _mapping(value, path)
-        if not isinstance(section.get("host"), str) or not section["host"]:
+        host = section.get("host")
+        if not isinstance(host, str) or not host:
             raise ConfigError(f"{path}: missing required key 'host'")
         base_path = _string(section, "base_path", "", path)
         if base_path and not base_path.startswith("/"):
             raise ConfigError(f"{path}.base_path: must start with '/'")
         upstreams[name] = UpstreamConfig(
-            host=section["host"],
-            port=_integer(section, "port", 443, path, 1, 65535),
-            use_tls=_boolean(section, "use_tls", True, path),
-            base_path=base_path.rstrip("/"),
+            host,
+            _integer(section, "port", 443, path, 1, 65535),
+            _boolean(section, "use_tls", True, path),
+            base_path.rstrip("/"),
         )
     return upstreams
 
 
 def _parse_adapters(
-    raw: Any,
-    upstreams: Mapping[str, UpstreamConfig],
-    pools: Mapping[str, PoolConfig] | None = None,
+    raw: object, upstreams: Mapping[str, UpstreamConfig], pools: Mapping[str, PoolConfig] | None = None
 ) -> dict[str, AdapterConfig]:
+    """Встроенные имена (`DEFAULT_ADAPTERS`) — как раньше; новое имя требует `upstream` и `prefixes`."""
     adapters = dict(DEFAULT_ADAPTERS)
     for name, value in _mapping(raw, "adapters").items():
         path = f"adapters.{name}"
-        if name not in DEFAULT_ADAPTERS:
-            raise ConfigError(f"{path}: unknown adapter (expected one of {sorted(DEFAULT_ADAPTERS)})")
         section = _mapping(value, path)
-        default = DEFAULT_ADAPTERS[name]
-        prefixes = _string_list(section, "prefixes", default.prefixes, path)
+        default = DEFAULT_ADAPTERS.get(name)
+        if default is None:
+            for required in ("upstream", "prefixes"):
+                if required not in section:
+                    raise ConfigError(f"{path}: new adapter requires {required!r}")
+            prefixes = _string_list(section, "prefixes", (), path)
+            if not prefixes:
+                raise ConfigError(f"{path}.prefixes: expected list of non-empty strings")
+            default_pool, default_upstream = "", ""
+        else:
+            prefixes = _string_list(section, "prefixes", default.prefixes, path)
+            default_pool, default_upstream = default.pool, default.upstream
         if any(not p.startswith("/") or (len(p) > 1 and p.endswith("/")) for p in prefixes):
             raise ConfigError(f"{path}.prefixes: each prefix must start with '/' and not end with '/'")
-        pool = _string(section, "pool", default.pool, path)
+        pool = _string(section, "pool", default_pool, path)
         if "pool" in section and pool and pools is not None and pool not in pools:
             raise ConfigError(f"{path}.pool: unknown pool {pool!r}")
-        adapters[name] = AdapterConfig(
-            prefixes,
-            _string(section, "upstream", default.upstream, path),
-            pool=pool,
-        )
+        adapters[name] = AdapterConfig(prefixes, _string(section, "upstream", default_upstream, path), pool=pool)
     for name, adapter in adapters.items():
         if adapter.upstream not in upstreams:
             raise ConfigError(f"adapters.{name}.upstream: unknown upstream {adapter.upstream!r}")
     return adapters
 
 
-def _validate_proxy(url: Any, pool_type: str, path: str) -> str:
+def _validate_proxy(url: object, pool_type: str, path: str) -> str:
     if not isinstance(url, str) or not url:
         raise ConfigError(f"{path}: proxy URL must be a non-empty string")
     try:
@@ -326,7 +428,7 @@ def _validate_proxy(url: Any, pool_type: str, path: str) -> str:
     return url
 
 
-def _parse_pools(raw: Any) -> dict[str, PoolConfig]:
+def _parse_pools(raw: object) -> dict[str, PoolConfig]:
     pools: dict[str, PoolConfig] = {}
     for name, value in _mapping(raw, "pools").items():
         path = f"pools.{name}"
@@ -334,27 +436,32 @@ def _parse_pools(raw: Any) -> dict[str, PoolConfig]:
         if "type" not in section:
             raise ConfigError(f"{path}: missing required key 'type'")
         pool_type = section["type"]
-        if pool_type not in POOL_TYPES:
+        if not isinstance(pool_type, str) or pool_type not in POOL_TYPES:
             raise ConfigError(f"{path}.type: expected one of {list(POOL_TYPES)}, got {pool_type!r}")
         strategy = section.get("strategy", "first_available")
-        if strategy not in STRATEGIES:
+        if not isinstance(strategy, str) or strategy not in STRATEGIES:
             raise ConfigError(f"{path}.strategy: expected one of {list(STRATEGIES)}, got {strategy!r}")
         proxies: tuple[str, ...] = ()
         if pool_type != "direct":
             listed = section.get("proxies")
             if not isinstance(listed, list) or not listed:
                 raise ConfigError(f"{path}.proxies: non-empty list required for pool type {pool_type!r}")
-            proxies = tuple(_validate_proxy(url, pool_type, f"{path}.proxies[{i}]") for i, url in enumerate(listed))
-        pools[name] = PoolConfig(name, pool_type, strategy, _boolean(section, "remote_dns", True, path), proxies)
-    pools.setdefault("direct", PoolConfig("direct", "direct"))
+            proxies = tuple(
+                _validate_proxy(url, pool_type, f"{path}.proxies[{i}]")
+                for i, url in enumerate(cast(list[object], listed))
+            )
+        pools[name] = PoolConfig(
+            name, pool_type, strategy, _boolean(section, "remote_dns", True, path), proxies, section.get("egress_id")
+        )
+    _ = pools.setdefault("direct", PoolConfig("direct", "direct"))
     return pools
 
 
-def _parse_rules(raw: Any, pools: Mapping[str, PoolConfig]) -> tuple[RuleConfig, ...]:
+def _parse_rules(raw: object, pools: Mapping[str, PoolConfig]) -> tuple[RuleConfig, ...]:
     if not isinstance(raw, list):
         raise ConfigError(f"rules: expected array, got {type(raw).__name__}")
-    rules = []
-    for index, value in enumerate(raw):
+    rules: list[RuleConfig] = []
+    for index, value in enumerate(cast(list[object], raw)):
         path = f"rules[{index}]"
         section = _mapping(value, path)
         if "pool" not in section:
@@ -368,7 +475,7 @@ def _parse_rules(raw: Any, pools: Mapping[str, PoolConfig]) -> tuple[RuleConfig,
             if not isinstance(regex, str) or not regex:
                 raise ConfigError(f"{path}.match_regex: expected non-empty string")
             try:
-                re.compile(regex)
+                _ = re.compile(regex)
             except re.error as exc:
                 raise ConfigError(f"{path}.match_regex: invalid regular expression ({exc})") from None
         if not prefixes and regex is None:
@@ -377,46 +484,60 @@ def _parse_rules(raw: Any, pools: Mapping[str, PoolConfig]) -> tuple[RuleConfig,
     return tuple(rules)
 
 
-def _alias(section: dict[str, Any], old: str, new: str) -> None:
+def _alias(section: dict[str, object], old: str, new: str) -> None:
     if old in section and new not in section:  # канонический ключ главнее алиаса
         section[new] = section[old]
 
 
-def _normalize(data: Any) -> Any:
+def _normalize(data: object) -> object:
     """Привести устаревшие алиасы (`host`, `urls`, `prefix`/`prefixes`) и вложенные секции `slots`/`routing` к плоской схеме."""
     if not isinstance(data, Mapping):
         return data
-    root = dict(data)
+    root = dict(_mapping(cast(object, data), "config"))
     routing = root.pop("routing", None)
     if isinstance(routing, Mapping):
-        for key, value in routing.items():
-            root.setdefault(key, value)
+        for key, value in _mapping(cast(object, routing), "routing").items():
+            _ = root.setdefault(key, value)
     slots = root.pop("slots", None)
     if isinstance(root.get("server"), Mapping):
-        server = root["server"] = dict(root["server"])
+        server = dict(_mapping(root["server"], "server"))
+        root["server"] = server
         if isinstance(slots, Mapping):
-            for key, value in slots.items():
-                server.setdefault(key, value)
+            for key, value in _mapping(cast(object, slots), "slots").items():
+                _ = server.setdefault(key, value)
+        for key in (
+            "max_inflight_per_backend",
+            "max_inflight_long_header",
+            "f08_policy",
+            "f08_v2_risk_ack",
+            "client_timeout_s",
+        ):
+            if key in root:
+                _ = server.setdefault(key, root[key])
         _alias(server, "host", "listen")
     if isinstance(root.get("pools"), Mapping):
-        pools = root["pools"] = dict(root["pools"])
+        pools = dict(_mapping(root["pools"], "pools"))
+        root["pools"] = pools
         for name, pool in pools.items():
             if isinstance(pool, Mapping):
-                pools[name] = pool = dict(pool)
-                _alias(pool, "urls", "proxies")
+                pool_copy = dict(_mapping(cast(object, pool), f"pools.{name}"))
+                pools[name] = pool_copy
+                _alias(pool_copy, "urls", "proxies")
     if isinstance(root.get("rules"), list):
-        rules = root["rules"] = list(root["rules"])
+        rules = list(cast(list[object], root["rules"]))
+        root["rules"] = rules
         for index, rule in enumerate(rules):
             if isinstance(rule, Mapping):
-                rules[index] = rule = dict(rule)
+                rule_copy = dict(_mapping(cast(object, rule), f"rules[{index}]"))
+                rules[index] = rule_copy
                 for alias in ("prefix", "prefixes"):
-                    if isinstance(rule.get(alias), str):
-                        rule[alias] = [rule[alias]]
-                    _alias(rule, alias, "match_prefix")
+                    if isinstance(rule_copy.get(alias), str):
+                        rule_copy[alias] = [rule_copy[alias]]
+                    _alias(rule_copy, alias, "match_prefix")
     return root
 
 
-def parse_config(data: Any) -> BridgeConfig:
+def parse_config(data: object) -> BridgeConfig:
     """Провалидировать словарь конфигурации и собрать неизменяемый снимок."""
     root = _mapping(_normalize(data), "config")
     for required in ("server", "pools", "rules"):
@@ -425,6 +546,11 @@ def parse_config(data: Any) -> BridgeConfig:
     server = _parse_server(_mapping(root["server"], "server"))
     upstreams = _parse_upstreams(root.get("upstreams", {}))
     pools = _parse_pools(root["pools"])
+    is_legacy = isinstance(data, Mapping) and ("slots" in data or "routing" in data or "adapters" in data)
+    if (route_de := pools.get("route-de")) is not None and not is_legacy and "route-hy2" not in pools:
+        for idx, url in enumerate(route_de.proxies):
+            if (ep := parse_proxy_url(url)).port in FORBIDDEN_ROUTE_DE_PORTS:
+                raise ConfigError(f"pools.route-de.proxies[{idx}]: forbidden proxy {ep.host}:{ep.port}")
     adapters = _parse_adapters(root.get("adapters", {}), upstreams, pools)
     rules = _parse_rules(root["rules"], pools)
     default_pool = _string(root, "default_pool", "direct", "config")
@@ -444,12 +570,13 @@ def parse_config(data: Any) -> BridgeConfig:
         rules=rules,
         default_pool=default_pool,
         geo_fallback_pool=fallback,
+        failover=_parse_failover(root),
     )
 
 
 def load_config_file(path: str | Path) -> BridgeConfig:
     try:
-        data = json.loads(Path(path).expanduser().read_bytes())
+        data = cast(object, json.loads(Path(path).expanduser().read_bytes()))
     except json.JSONDecodeError as exc:
         raise ConfigError(f"invalid JSON: {exc}") from None
     except UnicodeDecodeError as exc:
@@ -462,6 +589,14 @@ def load_config_file(path: str | Path) -> BridgeConfig:
 
 class ConfigManager:
     """Хранит текущий снимок; перечитывает файл при смене `os.stat()` и не теряет рабочий снимок при ошибке."""
+
+    _path: Path | None
+    _poll_interval: float
+    _clock: Callable[[], float]
+    _lock: LockType
+    _last_check: float
+    _snapshot: BridgeConfig
+    _budget: TokenBucketRetryBudget
 
     def __init__(
         self,
@@ -483,11 +618,13 @@ class ConfigManager:
         if initial is not None:
             self._snapshot = initial
         else:
+            assert self._path is not None
             self._signature = self._stat()
-            self._snapshot = load_config_file(self._path)  # type: ignore[arg-type]
+            self._snapshot = load_config_file(self._path)
+        self._budget = TokenBucketRetryBudget(self._snapshot.failover.retry_ratio, self._snapshot.failover.capacity)
 
     @classmethod
-    def from_dict(cls, data: Any) -> ConfigManager:
+    def from_dict(cls, data: object) -> ConfigManager:
         return cls(initial=parse_config(data))
 
     @property
@@ -498,15 +635,21 @@ class ConfigManager:
     def last_error(self) -> str | None:
         return self._last_error
 
+    @property
+    def retry_budget(self) -> TokenBucketRetryBudget:
+        """Failover-бюджет снимка; reload только ужимает его, токены не минтит."""
+        return self._budget
+
     def _stat(self) -> tuple[int, int]:
-        info = self._path.stat()  # type: ignore[union-attr]
+        assert self._path is not None
+        info = self._path.stat()
         return (info.st_mtime_ns, info.st_size)
 
     def get(self) -> BridgeConfig:
         """Текущий снимок; не чаще `poll_interval` проверяет файл на изменения."""
         if self._path is not None and self._clock() - self._last_check >= self._poll_interval:
             self._last_check = self._clock()
-            self.reload_if_changed()
+            _ = self.reload_if_changed()
         return self._snapshot
 
     def reload_if_changed(self) -> bool:
@@ -530,6 +673,7 @@ class ConfigManager:
                 LOGGER.error("config reload rejected, keeping previous snapshot: %s", exc)
                 return False
             self._snapshot = snapshot
+            self._budget.reload_config(retry_ratio=snapshot.failover.retry_ratio, capacity=snapshot.failover.capacity)
             self._last_error = None
             LOGGER.info("config reloaded from %s", self._path)
             return True

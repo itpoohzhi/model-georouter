@@ -211,7 +211,10 @@ def test_region_403_is_replayed_once_via_fallback_and_cached(track, start_bridge
     direct_up = track(HttpUpstream(region_blocked))
     proxied_up = track(HttpUpstream(ok_responder(b"served-via-proxy")))
     proxy = track(FakeConnectProxy(target=("127.0.0.1", proxied_up.port)))
-    bridge = start_bridge(make_config(direct_up.port, pools=proxy_pools(proxy.port), geo_fallback_pool="route-de"))
+    bridge = start_bridge(
+        make_config(direct_up.port, pools=proxy_pools(proxy.port), geo_fallback_pool="route-de", failover=True)
+    )
+    bridge.prime_replay_tokens(10)  # два независимых replay: первый запрос и запрос другой модели
     payload = body_for("gpt-5", "x" * 1000)
 
     first = http_request(bridge.port, "POST", PATH, payload)
@@ -241,7 +244,10 @@ def test_replay_happens_exactly_once_even_if_fallback_also_says_region_error(tra
     direct_up = track(HttpUpstream(region_blocked))
     proxied_up = track(HttpUpstream(region_blocked))
     proxy = track(FakeConnectProxy(target=("127.0.0.1", proxied_up.port)))
-    bridge = start_bridge(make_config(direct_up.port, pools=proxy_pools(proxy.port), geo_fallback_pool="route-de"))
+    bridge = start_bridge(
+        make_config(direct_up.port, pools=proxy_pools(proxy.port), geo_fallback_pool="route-de", failover=True)
+    )
+    bridge.prime_replay_tokens()
     response = http_request(bridge.port, "POST", PATH, body_for("gpt-5"))
     assert response.status == 403 and response.body == REGION_BODY  # ответ fallback-а отдаётся как есть
     assert len(direct_up.requests) == 1 and len(proxied_up.requests) == 1  # третьего запроса нет
@@ -295,7 +301,10 @@ def test_region_403_with_chunked_body_is_detected(track, start_bridge):
     direct_up = track(HttpUpstream(region_chunked))
     proxied_up = track(HttpUpstream(ok_responder(b"proxy-ok")))
     proxy = track(FakeConnectProxy(target=("127.0.0.1", proxied_up.port)))
-    bridge = start_bridge(make_config(direct_up.port, pools=proxy_pools(proxy.port), geo_fallback_pool="route-de"))
+    bridge = start_bridge(
+        make_config(direct_up.port, pools=proxy_pools(proxy.port), geo_fallback_pool="route-de", failover=True)
+    )
+    bridge.prime_replay_tokens()
     assert http_request(bridge.port, "POST", PATH, body_for("m")).body == b"proxy-ok"
 
 
@@ -375,8 +384,10 @@ def test_region_403_with_dead_fallback_returns_502_not_403(track, start_bridge):
             direct_up.port,
             pools={"route-de": {"type": "http_connect", "proxies": [dead]}},
             geo_fallback_pool="route-de",
+            failover=True,
         )
     )
+    bridge.prime_replay_tokens()
     response = http_request(bridge.port, "POST", PATH, body_for("gpt-5"))
     assert response.status == 502 and response.json["error"]["retryable"] is True
     assert bridge.server.geo_cache.is_blocked("opencode-ai", "gpt-5")  # блокировка всё равно запомнена
@@ -827,3 +838,135 @@ def test_cloudcode_unmodified_chunked_response_framing_normalized(track, start_b
     assert "transfer-encoding" not in response.headers
     assert response.headers["content-length"] == str(len(response.body))
     assert response.body == encoded
+
+
+# ─────────────── явный pool адаптера авторитетнее правил по model-id (task-6) ───────────────
+
+
+def test_adapter_pool_beats_global_model_rule(track, start_bridge):
+    direct_up = track(HttpUpstream(ok_responder(b"direct")))
+    proxied_up = track(HttpUpstream(ok_responder(b"via-proxy")))
+    proxy = track(FakeConnectProxy(target=("127.0.0.1", proxied_up.port)))
+    bridge = start_bridge(
+        make_config(
+            direct_up.port,
+            pools=proxy_pools(proxy.port),
+            rules=[{"match_prefix": ["claude-"], "pool": "direct"}],
+            upstreams={"vendor-ai": {"host": "127.0.0.1", "port": direct_up.port, "use_tls": False}},
+            adapters={"pinned": {"prefixes": ["/pinned"], "upstream": "vendor-ai", "pool": "route-de"}},
+        )
+    )
+    pinned = http_request(bridge.port, "POST", "/pinned/chat/completions", body_for("claude-3-opus"))
+    assert pinned.body == b"via-proxy" and len(proxy.connects) == 1  # pool адаптера победил правило
+    plain = http_request(bridge.port, "POST", "/chat/completions", body_for("claude-3-opus"))
+    assert plain.body == b"direct"  # адаптер без pool — по правилу
+
+
+def test_cloudcode_adapter_pool_survives_conflicting_rule(track, start_bridge):
+    """Обратная совместимость: у cloudcode pool=route-de из DEFAULT_ADAPTERS, правило его не перебивает."""
+    direct_up = track(HttpUpstream(ok_responder(b"direct")))
+    proxied_up = track(HttpUpstream(ok_responder(b"via-proxy")))
+    proxy = track(FakeConnectProxy(target=("127.0.0.1", proxied_up.port)))
+    bridge = start_bridge(
+        make_config(
+            direct_up.port,
+            pools=proxy_pools(proxy.port),
+            rules=[{"match_prefix": ["gemini-"], "pool": "direct"}],
+            upstreams={"cloudcode-pa": {"host": "127.0.0.1", "port": direct_up.port, "use_tls": False}},
+            adapters={"cloudcode": {"prefixes": ["/cloudcode"], "upstream": "cloudcode-pa"}},
+        )
+    )
+    response = http_request(bridge.port, "POST", "/cloudcode/v1internal:generateContent", body_for("gemini-3"))
+    assert response.status == 200 and response.body == b"via-proxy" and len(proxy.connects) == 1
+
+
+@pytest.mark.parametrize("proxied,retry", [(False, False), (True, False), (True, True)])
+def test_request_log_records_actual_proxy_endpoint(track, start_bridge, caplog, proxied, retry):
+    upstream = track(HttpUpstream(ok_responder(b"ok")))
+    proxy = track(FakeConnectProxy(target=("127.0.0.1", upstream.port)))
+    rejected = track(FakeConnectProxy(status=502))
+    urls = [f"http://loguser:logpassword@127.0.0.1:{proxy.port}"]
+    if retry:
+        urls.insert(0, f"http://retryuser:retrypassword@127.0.0.1:{rejected.port}")
+    config = make_config(
+        upstream.port,
+        pools={"route-de": {"type": "http_connect", "proxies": urls}},
+        rules=[{"match_prefix": ["proxied"], "pool": "route-de"}],
+        server={"pre_send_retries": 1},
+    )
+    bridge = start_bridge(config)
+    with caplog.at_level(logging.INFO, logger="model_georouter.server"):
+        response = http_request(bridge.port, "POST", PATH, body_for("proxied" if proxied else "direct"))
+        assert response.status == 200
+        assert wait_for(lambda: any(r.getMessage().startswith("request method=POST") for r in caplog.records))
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("request method=POST")]
+    assert len(lines) == 1
+    line = lines[0]
+    expected = f"127.0.0.1:{proxy.port}" if proxied else "-"
+    assert f" proxy={expected} status=200 " in line
+    assert f" pool={'route-de' if proxied else 'direct'} " in line
+    assert "loguser" not in line and "logpassword" not in line
+    assert "retryuser" not in line and "retrypassword" not in line
+    if retry:
+        assert len(rejected.connects) == 1 and len(proxy.connects) == 1
+        assert f"proxy=127.0.0.1:{rejected.port}" not in line
+    print(line)
+
+
+def test_f08v2_openai_stream_body_activates_long_header_admission_via_socket(track, start_bridge):
+    """Сквозной socket-тест: под f08_policy=v2 запрос с stream=true на /go/v1/chat/completions берёт long_header слот и отдаёт SSE, а stream=false не берёт."""
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_headers(conn, req):
+        entered.set()
+        release.wait(5)
+        sse_body = b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'
+        respond(conn, 200, sse_body, headers={"Content-Type": "text/event-stream"})
+
+    upstream = track(HttpUpstream(slow_headers))
+    bridge = start_bridge(
+        make_config(
+            upstream.port,
+            server={
+                "f08_policy": "v2",
+                "f08_v2_risk_ack": "AD-003/2026-11-14",
+                "total_egress_deadline": 40.0,
+                "headers_timeout": 10.0,
+                "inactivity_timeout": 10.0,
+            },
+        )
+    )
+
+    # 1. stream: true -> занимает long_header слот во время ожидания заголовков и отдаёт SSE 200 OK
+    results: list = []
+    stream_body = json.dumps({"model": "deepseek-v4.1-flash", "stream": True, "messages": []}).encode()
+    t = threading.Thread(
+        target=lambda: results.append(http_request(bridge.port, "POST", "/go/v1/chat/completions", stream_body)),
+        daemon=True,
+    )
+    t.start()
+    assert entered.wait(3)
+    assert wait_for(lambda: bridge.server.admission.inflight_long_header == 1)
+    release.set()
+    t.join(5)
+    assert len(results) == 1 and results[0].status == 200
+    assert b'"content":"ok"' in results[0].body
+    assert wait_for(lambda: bridge.server.admission.inflight_long_header == 0)
+
+    # 2. stream: false -> НЕ занимает long_header слот (остаётся 0)
+    entered.clear()
+    release.clear()
+    results2: list = []
+    non_stream_body = json.dumps({"model": "deepseek-v4.1-flash", "stream": False, "messages": []}).encode()
+    t2 = threading.Thread(
+        target=lambda: results2.append(http_request(bridge.port, "POST", "/go/v1/chat/completions", non_stream_body)),
+        daemon=True,
+    )
+    t2.start()
+    assert entered.wait(3)
+    assert bridge.server.admission.inflight_long_header == 0
+    release.set()
+    t2.join(5)
+    assert len(results2) == 1 and results2[0].status == 200
+    assert wait_for(bridge.slots_idle)

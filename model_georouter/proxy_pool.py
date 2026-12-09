@@ -10,12 +10,13 @@ import struct
 import threading
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlsplit
 
 from .errors import AllProxiesPenalizedError, EgressConnectError, EgressTimeoutError
 from .logging_utils import get_logger
+from .proxy_health_fsm import ProxyHealthFSM, ProxyHealthPolicy
 
 if TYPE_CHECKING:
     from .config import PoolConfig, ServerConfig
@@ -79,17 +80,23 @@ class EgressSettings:
     retry_sleep_seconds: float = 0.5
     retry_backoff_factor: float = 2.0
     retry_max_sleep_seconds: float = 3.0
+    single_pool_max_retries: int | None = None
+    setup_timeout_cap_s: float | None = None
+    max_attempts_per_op: int | None = None
 
     @classmethod
     def from_server(cls, server: ServerConfig) -> EgressSettings:
         return cls(
-            connect_timeout=server.connect_timeout,
-            total_deadline=server.total_egress_deadline,
-            retries=server.pre_send_retries,
-            penalty_seconds=server.proxy_fail_penalty_seconds,
-            retry_sleep_seconds=server.retry_sleep_seconds,
-            retry_backoff_factor=server.retry_backoff_factor,
-            retry_max_sleep_seconds=server.retry_max_sleep_seconds,
+            server.connect_timeout,
+            server.total_egress_deadline,
+            server.pre_send_retries,
+            server.proxy_fail_penalty_seconds,
+            server.retry_sleep_seconds,
+            server.retry_backoff_factor,
+            server.retry_max_sleep_seconds,
+            server.single_pool_max_retries,
+            server.setup_timeout_cap_s,
+            server.max_attempts_per_op,
         )
 
 
@@ -187,12 +194,7 @@ def open_direct(host: str, port: int, deadline: float) -> socket.socket:
 
 
 def _read_connect_head(sock: socket.socket, endpoint: ProxyEndpoint, deadline: float) -> bytearray:
-    """Прочитать голову ответа прокси до `\\r\\n\\r\\n` включительно, не забирая ни байта сверх неё.
-
-    `MSG_PEEK` показывает, что уже пришло; без разделителя забираем подсмотренное и блокируемся
-    на следующем peek до новых данных (без spin-wait), с разделителем — ровно до его конца.
-    Начало туннельного потока за разделителем остаётся в сокете.
-    """
+    """Прочитать голову ответа прокси до `\\r\\n\\r\\n` включительно через `MSG_PEEK` без лишнего чтения."""
     head = bytearray()
     while True:
         _arm(sock, deadline)
@@ -305,54 +307,81 @@ def open_socks5(
 class ProxyPoolManager:
     """Выбор прокси, штрафы и circuit breaker; состояние штрафов переживает hot-reload конфигурации."""
 
-    def __init__(self, *, clock: Callable[[], float] = time.time, rng: random.Random | None = None):
-        self._clock = clock
-        self._rng = rng or random.Random()
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.time,
+        rng: random.Random | None = None,
+        health_policy: ProxyHealthPolicy | None = None,
+    ):
+        self._clock, self._rng, self._lock = clock, rng or random.Random(), threading.Lock()
         self._penalties: dict[str, float] = {}
         self._endpoints: dict[str, ProxyEndpoint] = {}
-        self._lock = threading.Lock()
+        self._pool_sizes: dict[str, int] = {}
+        self._health_policy = health_policy
+        self._fsm = (
+            ProxyHealthFSM(health_policy, clock=self._clock, rng=self._rng) if health_policy is not None else None
+        )
 
     def endpoints(self, pool: PoolConfig) -> list[ProxyEndpoint]:
         with self._lock:
-            result = []
-            for url in pool.proxies:
-                endpoint = self._endpoints.get(url)
-                if endpoint is None:
-                    endpoint = self._endpoints[url] = parse_proxy_url(url)
-                result.append(endpoint)
-            return result
+            for u in pool.proxies:
+                self._pool_sizes[u] = len(pool.proxies)
+            return [self._endpoints.setdefault(u, parse_proxy_url(u)) for u in pool.proxies]
+
+    def _record_fail(self, endpoint: ProxyEndpoint | None, penalize: bool, seconds: float) -> None:
+        if endpoint is None:
+            return
+        if penalize:
+            self.penalize(endpoint, seconds)
+        elif self._fsm is not None:
+            self._fsm.release_probe(endpoint.raw, False)
 
     def penalize(self, endpoint: ProxyEndpoint, seconds: float) -> None:
-        """`penalty_until = time.time() + penalty_seconds`."""
+        if self._fsm is not None:
+            with self._lock:
+                psize = self._pool_sizes.get(endpoint.raw, 1)
+            until = self._fsm.record_failure(endpoint.raw, seconds, pool_size=psize)
+        else:
+            until = self._clock() + seconds
         with self._lock:
-            self._penalties[endpoint.raw] = self._clock() + seconds
+            self._penalties[endpoint.raw] = until
+
+    def record_success(self, endpoint: ProxyEndpoint | None) -> None:
+        if endpoint is None:
+            return
+        if self._fsm is not None:
+            self._fsm.record_success(endpoint.raw)
+        with self._lock:
+            self._penalties.pop(endpoint.raw, None)
 
     def is_penalized(self, endpoint: ProxyEndpoint) -> bool:
+        if self._fsm is not None:
+            return self._fsm.is_penalized(endpoint.raw)
         with self._lock:
             return self._penalties.get(endpoint.raw, 0.0) > self._clock()
 
-    def available(self, pool: PoolConfig, exclude: Iterable[str] = ()) -> list[ProxyEndpoint]:
-        excluded = set(exclude)
-        now = self._clock()
-        endpoints = self.endpoints(pool)
+    def available(
+        self, pool: PoolConfig, exclude: Iterable[str] = (), *, allow_keep_alive: bool = False
+    ) -> list[ProxyEndpoint]:
+        excluded, now, endpoints = set(exclude), self._clock(), self.endpoints(pool)
+        if self._fsm is not None:
+            return self._fsm.available_endpoints(endpoints, excluded, allow_keep_alive=allow_keep_alive)[0]
         with self._lock:
             return [e for e in endpoints if self._penalties.get(e.raw, 0.0) <= now and e.raw not in excluded]
 
     def ensure_available(self, pool: PoolConfig) -> None:
-        """Circuit breaker: все прокси в штрафе — мгновенный отказ без удержания слота."""
-        if pool.type != "direct" and not self.available(pool):
+        fsm = self._fsm
+        if pool.type != "direct" and not (fsm.has_available(self.endpoints(pool)) if fsm else self.available(pool)):
             raise AllProxiesPenalizedError(pool.name)
 
-    def select(self, pool: PoolConfig, exclude: Iterable[str] = ()) -> ProxyEndpoint | None:
-        """Выбрать прокси по стратегии пула; None — нет кандидатов (или пул direct)."""
-        if pool.type == "direct":
-            return None
-        candidates = self.available(pool, exclude)
+    def select(
+        self, pool: PoolConfig, exclude: Iterable[str] = (), *, allow_keep_alive: bool = False
+    ) -> ProxyEndpoint | None:
+        candidates = [] if pool.type == "direct" else self.available(pool, exclude, allow_keep_alive=allow_keep_alive)
         if not candidates:
             return None
-        if pool.strategy == "random":
-            return self._rng.choice(candidates)
-        return candidates[0]
+        return self._rng.choice(candidates) if pool.strategy == "random" else candidates[0]
 
     def stats(self, pools: Iterable[PoolConfig]) -> dict[str, dict[str, object]]:
         result: dict[str, dict[str, object]] = {}
@@ -389,12 +418,7 @@ class ProxyPoolManager:
 
     @staticmethod
     def _backoff_pause(pool: PoolConfig, settings: EgressSettings, attempt: int, single: bool, overall: float) -> None:
-        """Экспоненциальная пауза перед повтором к той же цели (direct или единственный прокси).
-
-        Пул из нескольких прокси не спит: непробованный кандидат берётся мгновенно, а без
-        кандидатов цикл завершается — пауза перед выходом бессмысленна. После последней
-        попытки и когда пауза не укладывается в остаток общего дедлайна — тоже без сна.
-        """
+        """Экспоненциальная пауза перед повтором к той же цели (direct или единственный прокси)."""
         if attempt >= settings.retries or (pool.type != "direct" and not single):
             return
         retry_number = attempt + 1  # attempt считается с 0: после первой неудачи идёт повтор №1
@@ -416,38 +440,56 @@ class ProxyPoolManager:
         wrap: Callable[[socket.socket], socket.socket] | None = None,
     ) -> socket.socket:
         """Открыть соединение к host:port через пул: ретраи до отправки, штраф упавших прокси, общий дедлайн."""
+        return self._connect(pool, host, port, settings, wrap)
+
+    def _connect(
+        self,
+        pool: PoolConfig,
+        host: str,
+        port: int,
+        settings: EgressSettings,
+        wrap: Callable[[socket.socket], socket.socket] | None = None,
+        on_attempt: Callable[[ProxyEndpoint | None], None] | None = None,
+    ) -> socket.socket:
+        """Внутренний вариант connect с наблюдением за фактически начатой попыткой."""
         overall = time.monotonic() + settings.total_deadline
         tried: set[str] = set()
         last: EgressConnectError | None = None
-        single = len(pool.proxies) == 1  # единственную прокси перебирать нечем: ретраи идут в неё же
+        single = len(pool.proxies) == 1
+        if self._fsm is not None:
+            cap_to, cap_ret = self._fsm.bounded_timeouts(settings, len(pool.proxies))
+            settings = replace(settings, connect_timeout=cap_to, retries=cap_ret)
+        if single and settings.single_pool_max_retries is not None:
+            settings = replace(settings, retries=min(settings.retries, settings.single_pool_max_retries))
         for attempt in range(settings.retries + 1):
             endpoint = None
             if pool.type != "direct":
-                endpoint = self.select(pool, set() if single else tried)
+                endpoint = self.select(
+                    pool, set() if single else tried, allow_keep_alive=(self._fsm is not None and not tried)
+                )
                 if endpoint is None:
                     if last is None:
                         raise AllProxiesPenalizedError(pool.name)
                     break
                 tried.add(endpoint.raw)
-            remaining = overall - time.monotonic()
-            if remaining <= 0:
-                last = EgressTimeoutError(f"total egress deadline of {settings.total_deadline:g}s exceeded")
-                break
+            if (remaining := overall - time.monotonic()) <= 0:
+                self._record_fail(endpoint, False, settings.penalty_seconds)
+                raise EgressTimeoutError(f"total egress deadline of {settings.total_deadline:g}s exceeded")
             attempt_start = time.monotonic()
             attempt_deadline = attempt_start + min(settings.connect_timeout, remaining)
-            target = endpoint.label if endpoint is not None else f"{host}:{port}"  # без учётных данных прокси
+            target = endpoint.label if endpoint is not None else f"{host}:{port}"
             penalize = endpoint is not None and (not single or attempt == settings.retries)
+            if on_attempt is not None:
+                on_attempt(endpoint)
             try:
                 sock = self._open(pool, endpoint, host, port, attempt_deadline)
             except (OSError, EgressConnectError) as exc:
                 last = self._normalize(exc, endpoint, host, port)
-                err_phase = last.phase or "connect"
-                if endpoint is not None and penalize:
-                    self.penalize(endpoint, settings.penalty_seconds)
+                self._record_fail(endpoint, penalize, settings.penalty_seconds)
                 logger.warning(
                     "proxy %s failed during %s: %s (penalized=%s, elapsed=%.1fms)",
                     target,
-                    err_phase,
+                    last.phase or "connect",
                     type(exc).__name__,
                     penalize,
                     (time.monotonic() - attempt_start) * 1000,
@@ -456,14 +498,16 @@ class ProxyPoolManager:
                 continue
             if wrap is None:
                 sock.settimeout(None)
+                self.record_success(endpoint)
                 return sock
             if time.monotonic() >= attempt_deadline:
-                # бюджет попытки ушёл на установление туннеля: прокси не виноват, штрафа нет
                 sock.close()
                 last = EgressTimeoutError(
                     f"connect timeout of {settings.connect_timeout:g}s exceeded before TLS handshake",
                     phase="tls_handshake",
                 )
+                if self._fsm is not None and endpoint is not None:
+                    self._fsm.release_probe(endpoint.raw, False)
                 logger.warning("connect timeout before TLS for %s (penalized=False)", target)
                 self._backoff_pause(pool, settings, attempt, single, overall)
                 continue
@@ -471,14 +515,14 @@ class ProxyPoolManager:
                 _arm(sock, attempt_deadline)
                 wrapped = wrap(sock)
                 wrapped.settimeout(None)
+                self.record_success(endpoint)
                 return wrapped
             except (OSError, ValueError) as exc:
                 sock.close()
                 last = EgressConnectError(
                     f"TLS handshake with {host} failed: {type(exc).__name__}", phase="tls_handshake"
                 )
-                if endpoint is not None and penalize:
-                    self.penalize(endpoint, settings.penalty_seconds)
+                self._record_fail(endpoint, penalize, settings.penalty_seconds)
                 logger.warning(
                     "proxy %s failed during tls_handshake: %s (penalized=%s, elapsed=%.1fms)",
                     target,

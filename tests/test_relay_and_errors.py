@@ -39,6 +39,7 @@ from model_georouter.relay import (
     INACTIVITY_TIMEOUT,
     UPSTREAM_TRUNCATED,
     SSERelay,
+    _DoneWatcher,
 )
 from tests.helpers import chunk, dechunk
 
@@ -487,3 +488,162 @@ def test_log_dir_and_rotated_files_are_private(tmp_path):  # RW-006
     files = sorted(directory.glob("bridge.log*"))
     assert len(files) >= 3  # текущий лог и несколько архивов ротации
     assert {stat.S_IMODE(f.stat().st_mode) for f in files} == {0o600}
+
+
+# ───────────────────────────── _DoneWatcher и завершение после [DONE] ─────────────────────────────
+
+
+def test_done_watcher_tail_bounded_and_byte_by_byte():
+    watcher = _DoneWatcher()
+    for _ in range(200):
+        watcher.feed(b'data: {"delta":"hello"}\n\n')
+        assert len(watcher._tail) <= 14
+        assert not watcher.seen
+    for byte in b"data: [DONE]\n\n":
+        watcher.feed(bytes([byte]))
+    assert watcher.seen
+
+
+def test_done_watcher_variants_crlf_and_no_space():
+    for payload in (b"data:[DONE]\n", b"data: [DONE]\r\n"):
+        watcher = _DoneWatcher()
+        watcher.feed(payload)
+        assert watcher.seen
+
+
+def test_client_close_after_done_before_terminator_is_complete():
+    rig = RelayRig(ChunkedFraming())
+    wire = chunk(b"data: one\n\ndata: [DONE]\n\n")
+    rig.up_peer.sendall(wire)
+    received = b""
+    while b"data: [DONE]\n\n" not in received:
+        rig.client_peer.settimeout(3)
+        received += rig.client_peer.recv(65536)
+    rig.client_peer.close()  # клиент ушёл до прихода 0\r\n\r\n
+    assert upstream_is_closed(rig.up_peer, 3.0)
+    result = rig.finish()
+    assert result.outcome == COMPLETE and result.bytes_sent == len(wire)
+
+
+def test_done_split_between_two_chunks_is_complete():
+    rig = RelayRig(ChunkedFraming())
+    part1 = chunk(b"data: [DO")
+    part2 = chunk(b"NE]\n\n")
+    rig.up_peer.sendall(part1)
+    rig.client_peer.settimeout(3)
+    got = rig.client_peer.recv(65536)
+    assert got == part1
+    rig.up_peer.sendall(part2)
+    rest = b""
+    while b"NE]\n\n" not in rest:
+        rig.client_peer.settimeout(3)
+        rest += rig.client_peer.recv(65536)
+    rig.client_peer.close()
+    assert upstream_is_closed(rig.up_peer, 3.0)
+    result = rig.finish()
+    assert result.outcome == COMPLETE and result.bytes_sent == len(part1) + len(part2)
+
+
+def test_done_split_between_two_recv_calls_is_complete():
+    rig = RelayRig(ChunkedFraming())
+    wire = chunk(b"data: [DONE]\n\n")
+    mid = len(wire) // 2
+    rig.up_peer.sendall(wire[:mid])
+    rig.client_peer.settimeout(3)
+    got = rig.client_peer.recv(65536)
+    assert got == wire[:mid]
+    time.sleep(0.05)
+    rig.up_peer.sendall(wire[mid:])
+    rest = b""
+    while len(rest) < len(wire[mid:]):
+        rig.client_peer.settimeout(3)
+        rest += rig.client_peer.recv(65536)
+    rig.client_peer.close()
+    assert upstream_is_closed(rig.up_peer, 3.0)
+    assert rig.finish().outcome == COMPLETE
+
+
+def test_done_in_initial_payload_is_complete():
+    wire = chunk(b"data: [DONE]\n\n")
+    framing = ChunkedFraming()
+    framing.feed(wire)
+    rig = RelayRig(framing, initial=wire, initial_fed=True)
+    rig.client_peer.settimeout(3)
+    got = rig.client_peer.recv(65536)
+    assert got == wire
+    rig.client_peer.close()
+    assert upstream_is_closed(rig.up_peer, 3.0)
+    assert rig.finish().outcome == COMPLETE
+
+
+def test_done_like_substring_inside_json_is_not_complete():
+    rig = RelayRig(ChunkedFraming())
+    rig.up_peer.sendall(chunk(b'data: {"t":"data: [DONE]"}\n\n'))
+    rig.client_peer.settimeout(3)
+    rig.client_peer.recv(65536)
+    rig.client_peer.close()
+    assert upstream_is_closed(rig.up_peer, 3.0)
+    assert rig.finish().outcome == CLIENT_CANCELLED
+
+
+def test_inactivity_timeout_after_done_is_complete():
+    rig = RelayRig(ChunkedFraming(), inactivity=0.2)
+    rig.up_peer.sendall(chunk(b"data: [DONE]\n\n"))
+    rig.client_peer.settimeout(3)
+    rig.client_peer.recv(65536)
+    assert rig.read_client_until_eof() == b""
+    assert upstream_is_closed(rig.up_peer, 3.0)
+    assert rig.finish().outcome == COMPLETE
+
+
+def test_inactivity_timeout_without_done_stays_timeout():
+    rig = RelayRig(ChunkedFraming(), inactivity=0.2)
+    rig.up_peer.sendall(chunk(b"data: one\n\n"))
+    rig.client_peer.settimeout(3)
+    rig.client_peer.recv(65536)
+    assert rig.read_client_until_eof() == b""
+    assert rig.finish().outcome == INACTIVITY_TIMEOUT
+
+
+def test_upstream_eof_after_done_stays_upstream_truncated():
+    rig = RelayRig(ChunkedFraming())
+    rig.up_peer.sendall(chunk(b"data: [DONE]\n\n"))
+    time.sleep(0.05)
+    rig.up_peer.close()
+    rig.read_client_until_eof()
+    assert rig.finish().outcome == UPSTREAM_TRUNCATED
+
+
+def test_partial_send_error_before_done_complete_stays_client_cancelled():
+    class PartialFailSocket:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def settimeout(self, _value: float) -> None:
+            pass
+
+        def setsockopt(self, *_args: object) -> None:
+            pass
+
+        def send(self, view: memoryview) -> int:
+            self.calls += 1
+            if self.calls == 1:
+                return min(6, len(view))
+            raise BrokenPipeError("client reset mid-send")
+
+        def shutdown(self, _how: int) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    up_relay_side, up_peer = socket.socketpair()
+    framing = ChunkedFraming()
+    relay = SSERelay(inactivity_timeout=1.0, write_timeout=1.0, poll_interval=0.05)
+    wire = chunk(b"data: [DONE]\n\n")
+    try:
+        result = relay.relay(up_relay_side, PartialFailSocket(), framing, initial=wire)  # type: ignore[arg-type]
+        assert result.outcome == CLIENT_CANCELLED
+        assert result.bytes_sent == 0
+    finally:
+        up_peer.close()

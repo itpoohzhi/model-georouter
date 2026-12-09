@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import re
 import select
 import socket
 import ssl
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .errors import FramingError
-from .http_wire import Framing
+from .http_wire import ChunkedFraming, Framing
 
 RELAY_CHUNK = 16384
 CLIENT_PROBE_SIZE = 4096
@@ -20,6 +22,35 @@ CLIENT_WRITE_TIMEOUT = "client_write_timeout"
 UPSTREAM_TRUNCATED = "upstream_truncated"
 UPSTREAM_ERROR = "upstream_error"
 INACTIVITY_TIMEOUT = "inactivity_timeout"
+
+_DONE_RE = re.compile(rb"\ndata: ?\[DONE\]\r?\n")
+_DONE_TAIL = len(b"\ndata: [DONE]\r\n") - 1  # 14 байт хвоста достаточно для любого разреза маркера
+
+
+class _DoneWatcher:
+    """Ловит SSE-маркер `data: [DONE]` в декодированном payload, храня лишь скользящий хвост."""
+
+    __slots__ = ("_tail", "seen")
+
+    def __init__(self) -> None:
+        self._tail = b"\n"  # виртуальный \n позволяет поймать маркер в самом начале потока
+        self.seen = False
+
+    def feed(self, payload: bytes) -> None:
+        """Учитывает очередную порцию payload, успешно отправленную клиенту."""
+        if self.seen or not payload:
+            return
+        window = self._tail + payload
+        if _DONE_RE.search(window) is not None:
+            self.seen = True
+            self._tail = b""
+            return
+        self._tail = window[-_DONE_TAIL:]
+
+
+def _gone_result(watcher: _DoneWatcher, sent: int) -> RelayResult:
+    """Закрытие сокета клиентом после `[DONE]` считаем штатным завершением, иначе отменой."""
+    return RelayResult(COMPLETE if watcher.seen else CLIENT_CANCELLED, sent)
 
 
 @dataclass(frozen=True)
@@ -107,6 +138,21 @@ class SSERelay:
             return True
         return data == b""
 
+    def _forward(
+        self,
+        client: socket.socket,
+        payload: bytes,
+        watcher: _DoneWatcher,
+        decoder: ChunkedFraming | None,
+    ) -> int:
+        """Отправляет байты клиенту и только после успешной записи обновляет детектор `[DONE]`."""
+        self._send(client, payload)
+        if decoder is None:
+            watcher.feed(payload)
+        else:
+            decoder.feed(payload)
+        return len(payload)
+
     def relay(
         self,
         upstream: socket.socket,
@@ -115,16 +161,18 @@ class SSERelay:
         *,
         initial: bytes = b"",
         initial_fed: bool = False,
+        on_chunk: Callable[[], object] | None = None,
     ) -> RelayResult:
         configure_socket(upstream)
         configure_socket(client)
         sent = 0
+        watcher = _DoneWatcher()
+        decoder = ChunkedFraming(sink=watcher.feed) if isinstance(framing, ChunkedFraming) else None
         try:
             if initial:
                 if not initial_fed:
                     initial = initial[: framing.feed(initial)]
-                self._send(client, initial)
-                sent += len(initial)
+                sent += self._forward(client, initial, watcher, decoder)
             last_data = time.monotonic()
             while not framing.complete:
                 pending = isinstance(upstream, ssl.SSLSocket) and upstream.pending() > 0
@@ -133,7 +181,7 @@ class SSERelay:
                 except (OSError, ValueError):
                     return RelayResult(UPSTREAM_ERROR, sent)
                 if client in readable and self._client_gone(client):
-                    return RelayResult(CLIENT_CANCELLED, sent)
+                    return _gone_result(watcher, sent)
                 if upstream in readable or pending:
                     try:
                         upstream.settimeout(0)
@@ -149,13 +197,14 @@ class SSERelay:
                     if data:
                         last_data = time.monotonic()
                         consumed = framing.feed(data)
-                        self._send(client, data[:consumed])
-                        sent += consumed
+                        sent += self._forward(client, data[:consumed], watcher, decoder)
+                        if on_chunk is not None:
+                            _ = on_chunk()
                 if time.monotonic() - last_data > self._inactivity:
-                    return RelayResult(INACTIVITY_TIMEOUT, sent)
+                    return RelayResult(COMPLETE if watcher.seen else INACTIVITY_TIMEOUT, sent)
             return RelayResult(COMPLETE, sent)
         except _ClientGone:
-            return RelayResult(CLIENT_CANCELLED, sent)
+            return _gone_result(watcher, sent)
         except _ClientTimeout:
             return RelayResult(CLIENT_WRITE_TIMEOUT, sent)
         except FramingError:
