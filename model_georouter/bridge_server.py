@@ -99,6 +99,19 @@ OVERLOADED_503 = (
 SKIPPED_REQUEST_HEADERS = frozenset({"host", "accept-encoding", "content-length", "expect"})
 _REPLAY_FLAGS = {"header_timeout": "timed_out", "protocol_error": "protocol_error"}
 _REQ_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+LICENSE_403_RETRIES = 2
+LICENSE_403_RETRY_DELAY_S = 0.4
+_GENERATION_PATH_MARKERS = (":streamGenerateContent", ":generateContent")
+
+
+def _is_generation_path(path: str) -> bool:
+    """True для генеративных путей CloudCode: только на них лицензионный 403 имеет смысл повторять."""
+    return any(marker in path for marker in _GENERATION_PATH_MARKERS)
+
+
+def sleep_license_retry() -> None:
+    """Пауза перед повтором после лицензионного 403 (всплеск отказов гаснет за доли секунды)."""
+    time.sleep(LICENSE_403_RETRY_DELAY_S)
 
 
 def _resolve_request_id(raw: str | None) -> str:
@@ -223,6 +236,14 @@ class _ReplayRequested(Exception):
     def __init__(self, *, verified_region: bool = True) -> None:
         super().__init__()
         self.verified_region = verified_region
+
+
+class _LicenseRetry(Exception):
+    """Внутренний сигнал повторить тот же запрос на том же пуле после лицензионного 403.
+
+    Отказ Google «нет лицензии» приходит приступообразно: соседний запрос на том же аккаунте
+    и том же пуле проходит. Повтор гасит такие всплески, поэтому клиент не видит карточку отказа.
+    """
 
 
 class _WorkerThreads(list[threading.Thread]):
@@ -660,6 +681,7 @@ class _Handler(socketserver.BaseRequestHandler):
         self.method, self.path = req.method, path
         self.req_id = _resolve_request_id(req.get("x-request-id"))
         self.retry_allowed = bridge_replay_allowed(dict(req.headers))
+        self.license_retries_left = LICENSE_403_RETRIES if _is_generation_path(path) else 0
         srv.metrics.incr("requests_total")
         self.body_done = req.get("content-length") in (None, "0") and req.get("transfer-encoding") is None
         runtime = srv.runtime_for(snapshot)
@@ -703,7 +725,14 @@ class _Handler(socketserver.BaseRequestHandler):
             try:
                 with srv.admission.admit(pool_name, path, deadline=deadline, is_stream=inspector.stream) as ticket:
                     _ = srv.config_manager.retry_budget.mint_on_admitted_primary()
-                    self._attempt(pool_name, replay_pool, ticket.deadline, probe=probe)
+                    while True:
+                        try:
+                            self._attempt(pool_name, replay_pool, ticket.deadline, probe=probe)
+                        except _LicenseRetry:
+                            sleep_license_retry()
+                            probe = ""
+                            continue
+                        break
             except _ReplayRequested as exc:
                 if exc.verified_region:
                     srv.geo_cache.mark_blocked(route.upstream, self.model, cfg.geo_cache_ttl_seconds)
@@ -927,6 +956,10 @@ class _Handler(socketserver.BaseRequestHandler):
             if collector.truncated or (collector.full and not framing.complete):
                 srv.metrics.incr("classified_403_truncated")
                 LOGGER.warning("403 body exceeds %d bytes: signatures beyond it are not checked", DIAGNOSTIC_BODY_LIMIT)
+        if license_403 and self.license_retries_left > 0 and not self.committed:
+            self.license_retries_left -= 1
+            srv.metrics.incr("retried_403_license")
+            raise _LicenseRetry
         replay_403 = region or (head.status == 403 and cfg.geo_fallback_on_any_403 and not license_403)
         if replay and not ok and self._live_replay_allowed(head.status, replay_403):
             raise _ReplayRequested(verified_region=region if head.status == 403 else True)
