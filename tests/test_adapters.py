@@ -945,6 +945,83 @@ def test_cloudcode_geo_403_fail_safe_returns_original() -> None:
             assert new_head.status == 403
 
 
+@pytest.mark.parametrize(
+    ("message", "reason"),
+    [
+        ("You do not have a valid license", None),
+        ("The subscription is not active, code #3501", None),
+        ("subscription missing", "SUBSCRIPTION_REQUIRED"),
+        ("account validation required", "VALIDATION_REQUIRED"),
+    ],
+)
+def test_cloudcode_is_license_403_markers(message: str, reason: str | None) -> None:
+    """Лицензионные маркеры (#3501, SUBSCRIPTION/VALIDATION_REQUIRED, текст про лицензию) — 403 лицензионный."""
+    error: dict[str, object] = {"code": 403, "status": "PERMISSION_DENIED", "message": message}
+    if reason is not None:
+        error["details"] = [{"reason": reason}]
+    body = json.dumps({"error": error}).encode("utf-8")
+    assert CLOUDCODE.is_license_403("/cloudcode/v1internal:streamGenerateContent", body) is True
+
+
+def test_cloudcode_is_license_403_geo_has_priority() -> None:
+    """Тело с одновременными лицензионным и гео-маркерами считается гео-403."""
+    body = json.dumps(
+        {
+            "error": {
+                "code": 403,
+                "status": "PERMISSION_DENIED",
+                "message": "You do not have a valid license #3501",
+                "details": [{"reason": "UNSUPPORTED_LOCATION"}],
+            }
+        }
+    ).encode("utf-8")
+    assert CLOUDCODE.is_license_403("/cloudcode/v1internal:streamGenerateContent", body) is False
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        json.dumps(
+            {"error": {"code": 403, "status": "PERMISSION_DENIED", "message": "caller lacks permission"}}
+        ).encode("utf-8"),
+        b"not a valid json {{",
+        b"",
+        json.dumps({"error": {"code": 403}}).encode("utf-8"),
+    ],
+)
+def test_cloudcode_is_license_403_foreign_bodies(body: bytes) -> None:
+    """Посторонний 403 без лицензионных сигнатур — не лицензионный."""
+    assert CLOUDCODE.is_license_403("/cloudcode/v1internal:streamGenerateContent", body) is False
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"not a valid json but with the #3501 code",
+        b"You do not have a valid license",
+    ],
+)
+def test_cloudcode_is_license_403_text_fallback(body: bytes) -> None:
+    """Маркеры в не-JSON теле тоже распознаются (код #3501 и текст про лицензию)."""
+    assert CLOUDCODE.is_license_403("/cloudcode/v1internal:streamGenerateContent", body) is True
+
+
+def test_cloudcode_is_license_403_only_own_paths() -> None:
+    """Предикат действует только на путях /cloudcode/*; чужой путь — False даже при маркере."""
+    body = b"You do not have a valid license"
+    assert CLOUDCODE.is_license_403("/cloudcode/v1internal:streamGenerateContent", body) is True
+    assert CLOUDCODE.is_license_403("/v1/chat/completions", body) is False
+
+
+def test_cloudcode_is_license_403_handles_gzip() -> None:
+    """Сжатый gzip-403 распознаётся; неподдерживаемое кодирование не ломает предикат."""
+    import gzip
+
+    body = json.dumps({"error": {"code": 403, "message": "You do not have a valid license"}}).encode("utf-8")
+    assert CLOUDCODE.is_license_403("/cloudcode/v1internal:streamGenerateContent", gzip.compress(body), "gzip") is True
+    assert CLOUDCODE.is_license_403("/cloudcode/v1internal:streamGenerateContent", body, "br") is False
+
+
 def test_cloudcode_bridge_end_to_end(track: Track, start_bridge: StartBridge) -> None:
     google_payload: dict[str, object] = {
         "currentTier": {"id": "standard-tier"},

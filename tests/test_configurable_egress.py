@@ -6,13 +6,13 @@ import json
 
 import pytest
 
-from model_georouter.bridge_server import _breaker
+from model_georouter.bridge_server import LICENSE_403_RETRIES, _breaker
 from model_georouter.config import ConfigManager, ServerConfig, parse_config
 from model_georouter.errors import ConfigError
 from model_georouter.proxy_health_fsm import ProxyHealthFSM, ProxyHealthPolicy
 from model_georouter.proxy_pool import EgressSettings
 from model_georouter.transport_failover import BreakerState, RouteCircuitBreaker
-from tests.helpers import FakeConnectProxy, HttpUpstream, http_request, make_config, respond
+from tests.helpers import LOCALHOST, FakeConnectProxy, HttpUpstream, http_request, make_config, respond
 
 PATH = "/v1/chat/completions"
 BODY = b'{"model":"test-model","messages":[]}'
@@ -56,6 +56,128 @@ def test_any_403_replay_preserves_cache_and_retry_fences(track, start_bridge, en
     if enabled and not region and not no_retry:
         assert http_request(bridge.port, "POST", PATH, BODY).status == 200
         assert len(direct.requests) == len(fallback.requests) == 2
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected", "fallback_calls", "cached"),
+    [
+        ("license", 403, 0, False),
+        ("geo", 200, 1, True),
+        ("plain", 200, 1, False),
+    ],
+)
+def test_cloudcode_license_403_skips_any_403_fallback(
+    track, start_bridge, kind: str, expected: int, fallback_calls: int, cached: bool
+) -> None:
+    """Лицензионный 403 не реплеится и не пишется в геокэш; гео/посторонний 403 — прежний фолбэк."""
+    bodies = {
+        "license": b'{"error":{"code":403,"status":"PERMISSION_DENIED","message":"You do not have a valid license #3501"}}',
+        "geo": b"not available in your country",
+        "plain": b"unknown forbidden response",
+    }
+    direct = track(HttpUpstream(lambda conn, _req: respond(conn, 403, bodies[kind])))
+    fallback = track(HttpUpstream(lambda conn, _req: respond(conn, 200, b"fallback")))
+    proxy = track(FakeConnectProxy(target=("127.0.0.1", fallback.port)))
+    bridge = start_bridge(
+        make_config(
+            direct.port,
+            pools={"fallback": {"type": "http_connect", "proxies": [f"http://127.0.0.1:{proxy.port}"]}},
+            rules=[{"match_prefix": ["test-model"], "pool": "direct"}],
+            upstreams={"cloudcode-pa": {"host": LOCALHOST, "port": direct.port, "use_tls": False}},
+            geo_fallback_pool="fallback",
+            failover=True,
+            server={"geo_fallback_on_any_403": True},
+        )
+    )
+    bridge.prime_replay_tokens(10)
+    response = http_request(bridge.port, "POST", "/cloudcode/v1internal:streamGenerateContent", BODY)
+    assert response.status == expected
+    assert response.body == (b"fallback" if expected == 200 else bodies[kind])
+    assert len(fallback.requests) == fallback_calls
+    assert bridge.server.geo_cache.is_blocked("cloudcode-pa", "test-model") is cached
+    expected_license = (LICENSE_403_RETRIES + 1) if kind == "license" else 0
+    assert bridge.server.metrics.snapshot().get("classified_403_license", 0) == expected_license
+
+
+LICENSE_BODY = b'{"error":{"code":403,"status":"PERMISSION_DENIED","message":"You do not have a valid license #3501"}}'
+
+
+@pytest.mark.parametrize(
+    ("fails", "expected_status", "expected_body", "retries"), [(2, 200, b"ok", 2), (5, 403, LICENSE_BODY, 2)]
+)
+def test_cloudcode_license_403_is_retried_on_generation_path(
+    track, start_bridge, fails, expected_status, expected_body, retries
+) -> None:
+    """Всплеск лицензионного 403 на генерации гасится повтором того же запроса на том же пуле."""
+    calls = {"n": 0}
+
+    def handler(conn, _req):
+        calls["n"] += 1
+        if calls["n"] <= fails:
+            respond(conn, 403, LICENSE_BODY)
+        else:
+            respond(conn, 200, b"ok")
+
+    direct = track(HttpUpstream(handler))
+    fallback = track(HttpUpstream(lambda conn, _req: respond(conn, 200, b"fallback")))
+    proxy = track(FakeConnectProxy(target=("127.0.0.1", fallback.port)))
+    bridge = start_bridge(
+        make_config(
+            direct.port,
+            pools={"fallback": {"type": "http_connect", "proxies": [f"http://127.0.0.1:{proxy.port}"]}},
+            rules=[{"match_prefix": ["test-model"], "pool": "direct"}],
+            upstreams={"cloudcode-pa": {"host": LOCALHOST, "port": direct.port, "use_tls": False}},
+            geo_fallback_pool="fallback",
+            failover=True,
+            server={"geo_fallback_on_any_403": True},
+        )
+    )
+    bridge.prime_replay_tokens(10)
+    response = http_request(bridge.port, "POST", "/cloudcode/v1internal:streamGenerateContent", BODY)
+    assert response.status == expected_status
+    assert response.body == expected_body
+    assert len(fallback.requests) == 0
+    assert bridge.server.metrics.snapshot().get("retried_403_license", 0) == retries
+
+
+def test_cloudcode_license_403_not_retried_on_non_generation_path(track, start_bridge) -> None:
+    """loadCodeAssist не генеративный путь: повтора нет, 403 уходит клиенту сразу."""
+    direct = track(HttpUpstream(lambda conn, _req: respond(conn, 403, LICENSE_BODY)))
+    bridge = start_bridge(
+        make_config(
+            direct.port,
+            upstreams={"cloudcode-pa": {"host": LOCALHOST, "port": direct.port, "use_tls": False}},
+            rules=[{"match_prefix": ["test-model"], "pool": "direct"}],
+        )
+    )
+    response = http_request(bridge.port, "POST", "/cloudcode/v1internal:loadCodeAssist", BODY)
+    assert response.status == 403
+    assert bridge.server.metrics.snapshot().get("retried_403_license", 0) == 0
+
+
+def test_cloudcode_license_403_on_load_code_assist_passes_through(track, start_bridge) -> None:
+    """Лицензионный 403 на loadCodeAssist уходит клиенту как есть, без fallback и без геокэша."""
+    body = b'{"error":{"code":403,"status":"PERMISSION_DENIED","message":"You do not have a valid license"}}'
+    direct = track(HttpUpstream(lambda conn, _req: respond(conn, 403, body)))
+    fallback = track(HttpUpstream(lambda conn, _req: respond(conn, 200, b"fallback")))
+    proxy = track(FakeConnectProxy(target=("127.0.0.1", fallback.port)))
+    bridge = start_bridge(
+        make_config(
+            direct.port,
+            pools={"fallback": {"type": "http_connect", "proxies": [f"http://127.0.0.1:{proxy.port}"]}},
+            rules=[{"match_prefix": ["test-model"], "pool": "direct"}],
+            upstreams={"cloudcode-pa": {"host": LOCALHOST, "port": direct.port, "use_tls": False}},
+            geo_fallback_pool="fallback",
+            failover=True,
+            server={"geo_fallback_on_any_403": True},
+        )
+    )
+    bridge.prime_replay_tokens(10)
+    response = http_request(bridge.port, "POST", "/cloudcode/v1internal:loadCodeAssist", BODY)
+    assert response.status == 403
+    assert len(fallback.requests) == 0
+    assert len(bridge.server.geo_cache) == 0
+    assert bridge.server.metrics.snapshot().get("classified_403_license") == 1
 
 
 def test_default_configurable_limits():

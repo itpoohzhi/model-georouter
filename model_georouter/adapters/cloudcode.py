@@ -38,6 +38,13 @@ class CloudCodeAdapter(ClientAdapter):
 
     _LOCATION_MARKERS = ("not available in your location", "UNSUPPORTED_LOCATION")
 
+    _LICENSE_MARKERS = (
+        "you do not have a valid license",
+        "subscription_required",
+        "validation_required",
+    )
+    _LICENSE_CODES = ("#3501",)
+
     def _is_geo_403_error(self, error: dict[str, object]) -> bool:
         """Узкий структурный предикат гео-403: проверяем только status, details и message.
 
@@ -59,6 +66,52 @@ class CloudCodeAdapter(ClientAdapter):
                     return True
         message = error.get("message")
         return isinstance(message, str) and any(marker in message for marker in self._LOCATION_MARKERS)
+
+    def is_license_403(self, path: str, raw_body: bytes, content_encoding: str | None = None) -> bool:
+        """Узкий предикат лицензионного 403 (нет подписки/валидации аккаунта) для собственных путей.
+
+        Тело распознаём по текстовым маркерам `#3501`, `SUBSCRIPTION_REQUIRED`, `VALIDATION_REQUIRED`
+        и `You do not have a valid license`. Гео-маркер имеет приоритет: тело, распознанное
+        `_is_geo_403_error`, лицензионным не считается. Посторонние 403 и не-`/cloudcode` пути — `False`.
+        """
+        if not self.matches(path):
+            return False
+        data = self._decode_body(raw_body, content_encoding)
+        if data is None:
+            return False
+        error = self._error_object(data)
+        if error is not None and self._is_geo_403_error(error):
+            return False
+        text = data.decode("utf-8", "replace")
+        lowered = text.lower()
+        if any(marker in lowered for marker in self._LICENSE_MARKERS):
+            return True
+        return any(code in text for code in self._LICENSE_CODES)
+
+    @staticmethod
+    def _decode_body(raw_body: bytes, content_encoding: str | None) -> bytes | None:
+        """Распаковать gzip-тело 403; `None` — пустое или неподдерживаемое кодирование."""
+        if not raw_body:
+            return None
+        encoding = (content_encoding or "identity").strip().lower()
+        if encoding in ("gzip", "x-gzip"):
+            try:
+                return zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw_body)
+            except zlib.error:
+                return None
+        if encoding not in ("", "identity"):
+            return None
+        return raw_body
+
+    @staticmethod
+    def _error_object(data: bytes) -> dict[str, object] | None:
+        """Достать `error` из JSON-тела, если тело — объект с объектным `error`."""
+        try:
+            payload = json.loads(data)
+        except (ValueError, RecursionError):
+            return None
+        error = payload.get("error") if isinstance(payload, dict) else None
+        return error if isinstance(error, dict) else None
 
     def _transform_geo_403(
         self, route: AdapterRoute, head: ResponseHead, body: bytes, raw_data: bytes

@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 from . import SERVICE_NAME, SERVICE_NAME_ALIASES, __version__, config_guard, egress_admission, egress_hedge
 from ._typing import override
-from .adapters import AdapterRegistry, AdapterRoute, AdminAdapter
+from .adapters import AdapterRegistry, AdapterRoute, AdminAdapter, ClientAdapter
 from .config import BridgeConfig, ConfigManager, PoolConfig, ServerConfig, UpstreamConfig
 from .egress_policy_helpers import (
     bounded_max_attempts,
@@ -99,6 +99,19 @@ OVERLOADED_503 = (
 SKIPPED_REQUEST_HEADERS = frozenset({"host", "accept-encoding", "content-length", "expect"})
 _REPLAY_FLAGS = {"header_timeout": "timed_out", "protocol_error": "protocol_error"}
 _REQ_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+LICENSE_403_RETRIES = 2
+LICENSE_403_RETRY_DELAY_S = 0.4
+_GENERATION_PATH_MARKERS = (":streamGenerateContent", ":generateContent")
+
+
+def _is_generation_path(path: str) -> bool:
+    """True для генеративных путей CloudCode: только на них лицензионный 403 имеет смысл повторять."""
+    return any(marker in path for marker in _GENERATION_PATH_MARKERS)
+
+
+def sleep_license_retry() -> None:
+    """Пауза перед повтором после лицензионного 403 (всплеск отказов гаснет за доли секунды)."""
+    time.sleep(LICENSE_403_RETRY_DELAY_S)
 
 
 def _resolve_request_id(raw: str | None) -> str:
@@ -223,6 +236,14 @@ class _ReplayRequested(Exception):
     def __init__(self, *, verified_region: bool = True) -> None:
         super().__init__()
         self.verified_region = verified_region
+
+
+class _LicenseRetry(Exception):
+    """Внутренний сигнал повторить тот же запрос на том же пуле после лицензионного 403.
+
+    Отказ Google «нет лицензии» приходит приступообразно: соседний запрос на том же аккаунте
+    и том же пуле проходит. Повтор гасит такие всплески, поэтому клиент не видит карточку отказа.
+    """
 
 
 class _WorkerThreads(list[threading.Thread]):
@@ -398,6 +419,14 @@ def _is_direct(pool: PoolConfig) -> bool:
 
 _BREAKERS: dict[str, RouteCircuitBreaker] = {}
 _BREAKER_LOCK = threading.Lock()
+
+
+def _is_license_403(adapter: ClientAdapter | None, path: str, body: bytes, encoding: str | None) -> bool:
+    """Лицензионный 403 по предикату адаптера; адаптер без метода сохраняет прежнее поведение (`False`)."""
+    check = getattr(adapter, "is_license_403", None)
+    if check is None:
+        return False
+    return bool(check(path, body, encoding))
 
 
 def _breaker(route_id: str, pool: str = "", cfg: ServerConfig | None = None) -> RouteCircuitBreaker:
@@ -652,6 +681,7 @@ class _Handler(socketserver.BaseRequestHandler):
         self.method, self.path = req.method, path
         self.req_id = _resolve_request_id(req.get("x-request-id"))
         self.retry_allowed = bridge_replay_allowed(dict(req.headers))
+        self.license_retries_left = LICENSE_403_RETRIES if _is_generation_path(path) else 0
         srv.metrics.incr("requests_total")
         self.body_done = req.get("content-length") in (None, "0") and req.get("transfer-encoding") is None
         runtime = srv.runtime_for(snapshot)
@@ -695,7 +725,14 @@ class _Handler(socketserver.BaseRequestHandler):
             try:
                 with srv.admission.admit(pool_name, path, deadline=deadline, is_stream=inspector.stream) as ticket:
                     _ = srv.config_manager.retry_budget.mint_on_admitted_primary()
-                    self._attempt(pool_name, replay_pool, ticket.deadline, probe=probe)
+                    while True:
+                        try:
+                            self._attempt(pool_name, replay_pool, ticket.deadline, probe=probe)
+                        except _LicenseRetry:
+                            sleep_license_retry()
+                            probe = ""
+                            continue
+                        break
             except _ReplayRequested as exc:
                 if exc.verified_region:
                     srv.geo_cache.mark_blocked(route.upstream, self.model, cfg.geo_cache_ttl_seconds)
@@ -886,7 +923,12 @@ class _Handler(socketserver.BaseRequestHandler):
             self._read_buffered_body(
                 up, framing_for_response(req.method, status, head.headers, body.extend), rest, cfg.body_timeout
             )
-            return self._send_transformed_response(*adapter.transform_response(route, head, bytes(body)))
+            raw = bytes(body)
+            if head.status == 403 and _is_license_403(
+                adapter, getattr(self, "path", "") or route.path, raw, head.get("content-encoding")
+            ):
+                srv.metrics.incr("classified_403_license")
+            return self._send_transformed_response(*adapter.transform_response(route, head, raw))
         if getattr(self, "_meta_key", None) is not None:
             body = bytearray()
             self._read_buffered_body(
@@ -897,18 +939,28 @@ class _Handler(socketserver.BaseRequestHandler):
             self._meta_key = None
             return self._send_transformed_response(head, raw)
         framing = framing_for_response(req.method, status, head.headers)
-        initial, initial_fed, region = rest, False, False
+        initial, initial_fed, region, license_403 = rest, False, False, False
         if head.status == 403:
             collector = BoundedCollector(DIAGNOSTIC_BODY_LIMIT)
             framing = framing_for_response(req.method, head.status, head.headers, collector.add)
             initial, initial_fed = self._read_diagnostic(up, framing, collector, rest, cfg.body_timeout), True
-            result = runtime.classifier.classify(403, bytes(collector.data), head.get("content-encoding"))
+            raw = bytes(collector.data)
+            result = runtime.classifier.classify(403, raw, head.get("content-encoding"))
             srv.metrics.incr("classified_403_region" if result.is_region_error else "classified_403_plain")
             region = result.is_region_error
+            if not region and _is_license_403(
+                adapter, getattr(self, "path", "") or route.path, raw, head.get("content-encoding")
+            ):
+                license_403 = True
+                srv.metrics.incr("classified_403_license")
             if collector.truncated or (collector.full and not framing.complete):
                 srv.metrics.incr("classified_403_truncated")
                 LOGGER.warning("403 body exceeds %d bytes: signatures beyond it are not checked", DIAGNOSTIC_BODY_LIMIT)
-        replay_403 = region or (head.status == 403 and cfg.geo_fallback_on_any_403)
+        if license_403 and self.license_retries_left > 0 and not self.committed:
+            self.license_retries_left -= 1
+            srv.metrics.incr("retried_403_license")
+            raise _LicenseRetry
+        replay_403 = region or (head.status == 403 and cfg.geo_fallback_on_any_403 and not license_403)
         if replay and not ok and self._live_replay_allowed(head.status, replay_403):
             raise _ReplayRequested(verified_region=region if head.status == 403 else True)
         self._relay(up, head, framing, initial, initial_fed)
