@@ -45,5 +45,12 @@ def test_positive_ttl_uses_path_value() -> None:
 def test_different_tokens_do_not_share_cache() -> None:
     cache = MetadataCache()
     one = cache.build_key(_query("/cloudcode/v1internal:loadCodeAssist"))
-    second = MetadataQuery("cloudcode", "daily-cloudcode-pa.googleapis.com:443", "POST", "/cloudcode/v1internal:loadCodeAssist", "", (("authorization", "Bearer t2"),))
+    second = MetadataQuery(
+        "cloudcode",
+        "daily-cloudcode-pa.googleapis.com:443",
+        "POST",
+        "/cloudcode/v1internal:loadCodeAssist",
+        "",
+        (("authorization", "Bearer t2"),),
+    )
     assert one != cache.build_key(second)
