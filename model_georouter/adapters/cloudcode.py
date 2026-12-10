@@ -104,8 +104,13 @@ class CloudCodeAdapter(ClientAdapter):
 
         Клиент видит завершённый ход с текстом, а не карточку `Agent terminated`.
         """
-        text = json.dumps({"response": {"candidates": [{"content": {"role": "model", "parts": [{"text": self.SOFT_NOTICE}]}}]}}, ensure_ascii=False)
-        tail = json.dumps({"response": {"candidates": [{"content": {"role": "model", "parts": []}, "finishReason": "STOP"}]}})
+        text = json.dumps(
+            {"response": {"candidates": [{"content": {"role": "model", "parts": [{"text": self.SOFT_NOTICE}]}}]}},
+            ensure_ascii=False,
+        )
+        tail = json.dumps(
+            {"response": {"candidates": [{"content": {"role": "model", "parts": []}, "finishReason": "STOP"}]}}
+        )
         return f"data: {text}\n\ndata: {tail}\n\n".encode()
 
     @staticmethod
