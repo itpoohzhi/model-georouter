@@ -705,6 +705,7 @@ class _Handler(socketserver.BaseRequestHandler):
         lookup = srv.metadata_cache.lookup_or_acquire(
             MetadataQuery(route.adapter, f"{up_cfg.host}:{up_cfg.port}", req.method, path, query, req.headers)
         )
+        srv.metrics.incr(f"metadata_cache_{lookup.kind}")
         if lookup.kind == "hit" and lookup.entry is not None:
             return self._send_cached_metadata(sock, lookup.entry)
         self._meta_key = lookup.key if lookup.kind == "leader" else None
