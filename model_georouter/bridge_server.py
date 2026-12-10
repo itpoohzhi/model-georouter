@@ -978,7 +978,7 @@ class _Handler(socketserver.BaseRequestHandler):
             and not self.committed
             and adapter is not None
             and getattr(adapter, "is_generation_path", None) is not None
-            and adapter.is_generation_path(route.path)
+            and adapter.is_generation_path(getattr(self, "path", "") or route.path)
         ):
             # Повторы исчерпаны: отдаём клиенту не 403, а короткий завершённый поток с пояснением,
             # чтобы ход закрывался мягко и без карточки «Agent terminated».
