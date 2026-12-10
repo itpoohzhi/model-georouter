@@ -942,7 +942,9 @@ class _Handler(socketserver.BaseRequestHandler):
                 up, framing_for_response(req.method, status, head.headers, body.extend), rest, cfg.body_timeout
             )
             raw = bytes(body)
-            srv.metadata_cache.complete(self._meta_key, status, head.headers, raw)
+            srv.metadata_cache.complete(
+                self._meta_key, status, head.headers, raw, srv.metadata_cache.ttl_for(getattr(self, "path", "") or "")
+            )
             self._meta_key = None
             return self._send_transformed_response(head, raw)
         framing = framing_for_response(req.method, status, head.headers)

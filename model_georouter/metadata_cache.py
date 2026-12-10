@@ -45,6 +45,37 @@ _HOP_BY_HOP_DROP = frozenset(
 )
 
 
+# Метаданные CloudCode: клиент запрашивает их десятки раз в минуту и получает от них же 403,
+# когда аккаунт придушен. Кэш снимает основной поток и заодно гасит отказы.
+CLOUDCODE_META_PATH_TTLS: tuple[tuple[str, float], ...] = (
+    ("v1internal:loadCodeAssist", 120.0),
+    ("v1internal:retrieveUserQuotaSummary", 15.0),
+    ("v1internal:fetchAvailableModels", 30.0),
+    ("v1internal:fetchUserInfo", 300.0),
+    ("v1internal:listExperiments", 300.0),
+    ("v1internal:fetchAdminControls", 300.0),
+)
+
+
+def ttl_for_path(path: str, default_ttl_s: float) -> float:
+    """TTL кэша для пути: короткий для изменчивых метаданных, обычный по умолчанию."""
+    for marker, ttl in CLOUDCODE_META_PATH_TTLS:
+        if marker in path:
+            return ttl
+    return default_ttl_s
+
+
+def _is_cached_metadata(path: str, method: str) -> bool:
+    """Кэшируются GET */models и POST служебных путей CloudCode из белого списка."""
+    clean_path = "/" + path.strip("/")
+    method = method.upper()
+    if method == "GET":
+        return clean_path.endswith("/models") or clean_path == "/models"
+    if method == "POST":
+        return any(marker in clean_path for marker, _ in CLOUDCODE_META_PATH_TTLS)
+    return False
+
+
 def cache_enabled() -> bool:
     """True если GEOROUTER_METADATA_CACHE_ENABLED=1 (default)."""
     raw = os.environ.get(FLAG_METADATA_CACHE, "1").strip().lower()
@@ -143,12 +174,16 @@ class MetadataCache:
         raw = b"__anon__" if not scoped else b"".join(f"{len(k)}:{k}={len(v)}:{v}|".encode() for k, v in scoped)
         return hmac.new(self._secret, raw, hashlib.sha256).hexdigest()
 
+    def ttl_for(self, path: str) -> float:
+        """TTL для пути: короткий для метаданных CloudCode, иначе общий TTL кэша."""
+        return ttl_for_path(path, self._cfg.ttl_s)
+
     def build_key(self, req: MetadataQuery) -> tuple[str, str, str, str, str, str] | None:
         """Строит канонический ключ кэша или None при правиле обхода."""
-        if not cache_enabled() or req.method.upper() != "GET":
+        if not cache_enabled():
             return None
         clean_path = "/" + req.path.strip("/")
-        if not clean_path.endswith("/models") and clean_path != "/models":
+        if not _is_cached_metadata(clean_path, req.method):
             return None
         lowered = _norm_headers(req.headers)
         if _has_bypass_header(lowered):
@@ -156,7 +191,7 @@ class MetadataCache:
         cquery, has_secret = _canonical_query(req.query)
         if has_secret:
             return None
-        return (req.route_id, req.upstream_target, "GET", clean_path, cquery, self._auth_hmac(lowered))
+        return (req.route_id, req.upstream_target, req.method.upper(), clean_path, cquery, self._auth_hmac(lowered))
 
     def lookup_or_acquire(self, req: MetadataQuery, *, wait_timeout_s: float = 10.0) -> CacheLookup:
         """Возвращает hit, leader (вызывающий идёт в upstream и обязан позвать complete) или bypass."""
@@ -186,11 +221,12 @@ class MetadataCache:
         status: int,
         headers: Sequence[tuple[str, str]],
         body: bytes,
+        ttl_s: float | None = None,
     ) -> None:
         """Завершает singleflight; кэширует строго 200 OK JSON (negative_ttl=0)."""
         if key is None:
             return
-        entry = self._build_entry(status, headers, body)
+        entry = self._build_entry(status, headers, body, ttl_s)
         with self._lock:
             if entry is not None:
                 self._store_locked(key, entry)
@@ -200,7 +236,7 @@ class MetadataCache:
                 flight.event.set()
 
     def _build_entry(
-        self, status: int, headers: Sequence[tuple[str, str]], body: bytes
+        self, status: int, headers: Sequence[tuple[str, str]], body: bytes, ttl_s: float | None = None
     ) -> CachedMetadataResponse | None:
         if status != 200 or len(body) > self._cfg.max_body_bytes:
             return None
@@ -214,7 +250,10 @@ class MetadataCache:
             return None
         clean_hdrs = tuple((k, v) for k, v in headers if k.lower() not in _HOP_BY_HOP_DROP)
         return CachedMetadataResponse(
-            status=200, headers=clean_hdrs, body=body, expires_at=self._clock() + self._cfg.ttl_s
+            status=200,
+            headers=clean_hdrs,
+            body=body,
+            expires_at=self._clock() + (self._cfg.ttl_s if ttl_s is None else ttl_s),
         )
 
     def _remove_locked(self, key: tuple[str, str, str, str, str, str]) -> None:
