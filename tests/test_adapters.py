@@ -1194,3 +1194,21 @@ def test_cloudcode_403_license_and_extra_fields_are_not_geo() -> None:
             assert new_body == body
             assert new_head == head
             assert new_head.status == 403
+
+
+def test_cloudcode_synthetic_license_stream_is_valid_sse() -> None:
+    """Синтетический ответ — два SSE-кадра с текстом и финалом, клиент видит завершённый ход."""
+    body = CLOUDCODE.synthetic_license_stream().decode()
+    frames = [line for line in body.splitlines() if line.startswith("data: ")]
+    assert len(frames) == 2
+    first = json.loads(frames[0][len("data: ") :])
+    text = first["response"]["candidates"][0]["content"]["parts"][0]["text"]
+    assert "#" not in text and "Retry" in text
+    assert json.loads(frames[1][len("data: ") :])["response"]["candidates"][0]["finishReason"] == "STOP"
+
+
+def test_cloudcode_is_generation_path() -> None:
+    """Генеративными считаются только пути генерации CloudCode."""
+    assert CLOUDCODE.is_generation_path("/cloudcode/v1internal:streamGenerateContent") is True
+    assert CLOUDCODE.is_generation_path("/cloudcode/v1internal:fetchAvailableModels") is False
+    assert CLOUDCODE.is_generation_path("/v1/chat/completions") is False
