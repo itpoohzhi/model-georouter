@@ -54,3 +54,25 @@ def test_different_tokens_do_not_share_cache() -> None:
         (("authorization", "Bearer t2"),),
     )
     assert one != cache.build_key(second)
+
+
+def test_load_code_assist_hits_cache_after_first_call(track, start_bridge) -> None:
+    """loadCodeAssist кэшируется через ветку адаптера: второй вызов не идёт в upstream."""
+    from tests.helpers import LOCALHOST, HttpUpstream, http_request, make_config, respond
+
+    calls = {"n": 0}
+
+    def handler(conn, _req):
+        calls["n"] += 1
+        respond(conn, 200, b'{"allowedTiers": []}', {"Content-Type": "application/json"})
+
+    upstream = track(HttpUpstream(handler))
+    bridge = start_bridge(
+        make_config(
+            upstream.port, upstreams={"cloudcode-pa": {"host": LOCALHOST, "port": upstream.port, "use_tls": False}}
+        )
+    )
+    body = b'{"metadata":{"ideType":"ANTIGRAVITY"}}'
+    for _ in range(3):
+        http_request(bridge.port, "POST", "/cloudcode/v1internal:loadCodeAssist", body)
+    assert calls["n"] == 1

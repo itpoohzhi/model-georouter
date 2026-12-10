@@ -936,6 +936,17 @@ class _Handler(socketserver.BaseRequestHandler):
                 adapter, getattr(self, "path", "") or route.path, raw, head.get("content-encoding")
             ):
                 srv.metrics.incr("classified_403_license")
+            if getattr(self, "_meta_key", None) is not None:
+                # Ветка адаптера возвращается раньше общего кэширующего блока, из-за чего
+                # кэш не заполнялся и висящие in-flight записи упирали лимит (bypass).
+                srv.metadata_cache.complete(
+                    self._meta_key,
+                    head.status,
+                    head.headers,
+                    raw,
+                    srv.metadata_cache.ttl_for(getattr(self, "path", "") or ""),
+                )
+                self._meta_key = None
             return self._send_transformed_response(*adapter.transform_response(route, head, raw))
         if getattr(self, "_meta_key", None) is not None:
             body = bytearray()
