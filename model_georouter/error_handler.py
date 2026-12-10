@@ -18,7 +18,10 @@ from .errors import (
     UpstreamProtocolError,
     UpstreamTimeoutError,
 )
-from .logging_utils import mask_secrets
+from .logging_utils import get_logger, mask_secrets
+from .v2_security import SafeFailure, build_safe_failure
+
+LOGGER = get_logger("model_georouter.error_handler")
 
 REASONS = {
     200: "OK",
@@ -33,6 +36,14 @@ REASONS = {
     504: "Gateway Timeout",
 }
 RETRY_AFTER_SECONDS = 5
+
+
+class UpstreamHeadError(UpstreamProtocolError):
+    """Сбой чтения заголовков upstream с фиксированным безопасным `detail_code` (header_eof и т.п.)."""
+
+    def __init__(self, message: str, detail_code: str):
+        super().__init__(message)
+        self.detail_code = detail_code
 
 
 @dataclass(frozen=True)
@@ -81,6 +92,35 @@ class ErrorHandler:
         error.update(extra or {})
         return ErrorResponse(status, {"error": error}, dict(headers or {}))
 
+    @staticmethod
+    def safe_failure(exc: BaseException, request_id: str = "-", endpoint_id: str = "-") -> SafeFailure | None:
+        """Безопасное описание сбоя upstream (без текста исключения и цепочки); для прочих ошибок — None."""
+        if not isinstance(exc, UpstreamProtocolError):
+            return None
+        detail = exc.detail_code if isinstance(exc, UpstreamHeadError) else "protocol_error"
+        return build_safe_failure(
+            exc,
+            code="upstream_unreachable",
+            request_id=request_id,
+            endpoint_id=endpoint_id,
+            retryable=True,
+            detail_code=detail,
+        )
+
+    def log_failure(self, exc: BaseException, stage: str, request_id: str = "-", endpoint_id: str = "-") -> None:
+        """Пишет в лог только безопасные метаданные сбоя upstream (0 секретов, без str(exc))."""
+        failure = self.safe_failure(exc, request_id, endpoint_id)
+        if failure is not None:
+            LOGGER.warning(
+                "upstream failure stage=%s code=%s detail_code=%s retryable=%s req_id=%s endpoint=%s",
+                stage,
+                failure.code,
+                failure.detail_code,
+                failure.retryable,
+                mask_secrets(failure.request_id),
+                mask_secrets(failure.endpoint_id),
+            )
+
     def convert(self, exc: BaseException) -> ErrorResponse:
         if isinstance(exc, AllProxiesPenalizedError):
             return self.build(502, "proxy_unavailable", str(exc), retryable=True)
@@ -93,7 +133,8 @@ class ErrorHandler:
                 504, "upstream_timeout", str(exc) or "upstream sent no response headers in time", retryable=True
             )
         if isinstance(exc, UpstreamProtocolError):
-            return self.build(502, "upstream_unreachable", str(exc), retryable=True)
+            extra = {"detail_code": exc.detail_code} if isinstance(exc, UpstreamHeadError) else None
+            return self.build(502, "upstream_unreachable", str(exc), retryable=True, extra=extra)
         if isinstance(exc, SlotsExhaustedError):
             return self.build(
                 503,

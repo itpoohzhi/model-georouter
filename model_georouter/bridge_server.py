@@ -26,7 +26,7 @@ from .egress_policy_helpers import (
     floor_breaker_params,
     should_reject_breaker_floor,
 )
-from .error_handler import ErrorHandler, json_response_bytes
+from .error_handler import ErrorHandler, UpstreamHeadError, json_response_bytes
 from .errors import (
     AllProxiesPenalizedError,
     BadRequestError,
@@ -86,6 +86,7 @@ from .retry_budget import (
     transition,
 )
 from .upstream_state import UpstreamStateWriter
+from .v2_security import classify_head_error
 
 LOGGER = get_logger("model_georouter.server")
 
@@ -578,7 +579,10 @@ class _Handler(socketserver.BaseRequestHandler):
             if isinstance(exc, PreRelayClientResetError):
                 srv.metrics.incr("client_cancelled")
             return
-        if not isinstance(exc, BridgeError):
+        if isinstance(exc, BridgeError):
+            # Ошибки моста журналируются без исходного traceback и его секретов.
+            srv.error_handler.log_failure(exc, "final", self.req_id or "-", self.proxy_endpoint)
+        else:
             # LOG014 false positive: _fail() always runs inside `except` (see handle()),
             # so sys.exception() is set and exc_info carries the real traceback.
             LOGGER.error("internal error: %s", type(exc).__name__, exc_info=True)  # noqa: LOG014
@@ -828,6 +832,7 @@ class _Handler(socketserver.BaseRequestHandler):
                     self._ctx[0], up, hdr_wait, None if long_header else deadline, self._read_upstream_head
                 )
             except (AllProxiesPenalizedError, EgressConnectError, UpstreamTimeoutError, UpstreamProtocolError) as exc:
+                srv.error_handler.log_failure(exc, "attempt", self.req_id or "-", self.proxy_endpoint)
                 event = self._attempt_event(exc, deadline, self._last_proxy_endpoint)
                 _breaker(route.upstream, pool_name, cfg).record_failure(int(time.monotonic()))
                 state = transition(state, event)
@@ -992,9 +997,9 @@ class _Handler(socketserver.BaseRequestHandler):
         except TimeoutError as exc:
             if dl is not None and dl.expired():
                 raise UpstreamTimeoutError(f"upstream request send exceeded {timeout:g}s deadline") from None
-            raise UpstreamProtocolError(f"failed to send request to upstream: {type(exc).__name__}") from exc
+            raise UpstreamProtocolError(f"failed to send request to upstream: {type(exc).__name__}") from None
         except OSError as exc:
-            raise UpstreamProtocolError(f"failed to send request to upstream: {type(exc).__name__}") from exc
+            raise UpstreamProtocolError(f"failed to send request to upstream: {type(exc).__name__}") from None
         finally:
             body.release()
 
@@ -1012,9 +1017,10 @@ class _Handler(socketserver.BaseRequestHandler):
             except HeadError as exc:
                 if exc.kind == "timeout":
                     raise UpstreamTimeoutError(f"upstream sent no response headers within {timeout:g}s") from None
-                raise UpstreamProtocolError("upstream closed the connection before sending a response") from None
+                detail_code, text = classify_head_error(exc.kind)  # eof и too_large различимы, без str(exc)
+                raise UpstreamHeadError(text, detail_code) from None
             except OSError as exc:
-                raise UpstreamProtocolError(f"upstream connection failed: {type(exc).__name__}") from exc
+                raise UpstreamProtocolError(f"upstream connection failed: {type(exc).__name__}") from None
             head = parse_response_head(block)
             if 100 <= head.status < 200 and head.status != 101:
                 initial = rest
