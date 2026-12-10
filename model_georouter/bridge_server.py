@@ -973,6 +973,23 @@ class _Handler(socketserver.BaseRequestHandler):
             self.license_retries_left -= 1
             srv.metrics.incr("retried_403_license")
             raise _LicenseRetry
+        if (
+            license_403
+            and not self.committed
+            and adapter is not None
+            and getattr(adapter, "is_generation_path", None) is not None
+            and adapter.is_generation_path(route.path)
+        ):
+            # Повторы исчерпаны: отдаём клиенту не 403, а короткий завершённый поток с пояснением,
+            # чтобы ход закрывался мягко и без карточки «Agent terminated».
+            srv.metrics.incr("softened_403_license")
+            head = ResponseHead(
+                "HTTP/1.1",
+                200,
+                "OK",
+                (("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache")),
+            )
+            return self._send_transformed_response(head, adapter.synthetic_license_stream())
         replay_403 = region or (head.status == 403 and cfg.geo_fallback_on_any_403 and not license_403)
         if replay and not ok and self._live_replay_allowed(head.status, replay_403):
             raise _ReplayRequested(verified_region=region if head.status == 403 else True)

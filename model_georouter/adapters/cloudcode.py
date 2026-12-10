@@ -88,6 +88,26 @@ class CloudCodeAdapter(ClientAdapter):
             return True
         return any(code in text for code in self._LICENSE_CODES)
 
+    # Генеративные пути, на которых лицензионный отказ имеет смысл отдать мягко.
+    GENERATION_PATH_MARKERS: tuple[str, ...] = (":streamGenerateContent", ":generateContent")
+    SOFT_NOTICE = (
+        "⚠️ Google отбил запрос: аккаунт без действующей лицензии или исчерпана квота. "
+        "Ход прерван до первого байта — нажмите Retry; аккаунт переключается автоматически."
+    )
+
+    def is_generation_path(self, path: str) -> bool:
+        """True для генеративных путей CloudCode (там ответ — поток SSE)."""
+        return self.matches(path) and any(marker in path for marker in self.GENERATION_PATH_MARKERS)
+
+    def synthetic_license_stream(self) -> bytes:
+        """Синтетический SSE-ответ вместо 403: один кадр с пояснением и финальный кадр.
+
+        Клиент видит завершённый ход с текстом, а не карточку `Agent terminated`.
+        """
+        text = json.dumps({"response": {"candidates": [{"content": {"role": "model", "parts": [{"text": self.SOFT_NOTICE}]}}]}}, ensure_ascii=False)
+        tail = json.dumps({"response": {"candidates": [{"content": {"role": "model", "parts": []}, "finishReason": "STOP"}]}})
+        return f"data: {text}\n\ndata: {tail}\n\n".encode()
+
     @staticmethod
     def _decode_body(raw_body: bytes, content_encoding: str | None) -> bytes | None:
         """Распаковать gzip-тело 403; `None` — пустое или неподдерживаемое кодирование."""
