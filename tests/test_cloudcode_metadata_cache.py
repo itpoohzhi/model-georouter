@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from model_georouter.metadata_cache import CLOUDCODE_META_PATH_TTLS, MetadataCache, MetadataQuery, ttl_for_path
+from model_georouter.metadata_cache import CLOUDCODE_META_PATH_TTLS, MetadataCache, MetadataQuery
 
 AUTH = (("authorization", "Bearer t1"),)
 
@@ -39,7 +39,7 @@ def test_positive_ttl_uses_path_value() -> None:
     cache.complete(key, 200, (("content-type", "application/json"),), b"{}", ttl_s=cache.ttl_for(key[3]))
     entry = cache.lookup_or_acquire(_query("/cloudcode/v1internal:retrieveUserQuotaSummary")).entry
     assert entry is not None
-    assert entry.expires_at <= cache._clock() + 15.0  # noqa: SLF001
+    assert entry.expires_at <= cache._clock() + 15.0
 
 
 def test_different_tokens_do_not_share_cache() -> None:
