@@ -1,11 +1,17 @@
 """Проверки безопасного переноса ошибок без исходных секретов и цепочек."""
 
 import json
+import logging
 import traceback
 from dataclasses import FrozenInstanceError, asdict, fields
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 
+from model_georouter.bridge_server import _Handler
+from model_georouter.error_handler import ErrorHandler
+from model_georouter.errors import UpstreamProtocolError
 from model_georouter.v2_security import SafeFailure, build_safe_failure, classify_head_error, raise_safe_error
 
 
@@ -28,6 +34,64 @@ def _assert_no_secrets(text: str) -> None:
     """Проверяет отсутствие всех трёх секретных маркеров."""
     for location in ("MESSAGE", "CAUSE", "CONTEXT"):
         assert "CANARY_" + location + "_SECRET" not in text
+
+
+@pytest.mark.parametrize("error_type", [OSError, TimeoutError])
+def test_send_upstream_error_suppresses_source_traceback(error_type: type[OSError]) -> None:
+    handler = object.__new__(_Handler)
+    body = memoryview(b"")
+    handler._ctx = (None, None, None, None, SimpleNamespace(path="/"), "", None, SimpleNamespace(view=lambda: body))
+    upstream = Mock()
+    upstream.sendall.side_effect = error_type("CANARY_MESSAGE_" + "SECRET")
+    with (
+        patch("model_georouter.bridge_server.build_upstream_request", return_value=b"request"),
+        pytest.raises(UpstreamProtocolError) as caught,
+    ):
+        handler._send_upstream_request(upstream, 1.0)
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__
+    _assert_no_secrets("".join(traceback.format_exception(caught.value)))
+
+
+def test_read_upstream_error_suppresses_source_traceback() -> None:
+    with (
+        patch("model_georouter.bridge_server.read_head_block", side_effect=OSError("CANARY_MESSAGE_" + "SECRET")),
+        pytest.raises(UpstreamProtocolError) as caught,
+    ):
+        _Handler._read_upstream_head(Mock(), 1.0)
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__
+    _assert_no_secrets("".join(traceback.format_exception(caught.value)))
+
+
+@pytest.mark.parametrize("through_fail", [False, True])
+def test_real_failure_logging_does_not_format_secret_chain(
+    caplog: pytest.LogCaptureFixture, through_fail: bool
+) -> None:
+    error_handler = ErrorHandler()
+    handler = object.__new__(_Handler)
+    handler.server = SimpleNamespace(error_handler=error_handler, metrics=Mock())
+    handler.committed, handler.body_done = False, True
+    handler.req_id, handler.proxy_endpoint = "request-1", "endpoint-1"
+    handler._send_bytes = Mock()
+    with caplog.at_level(logging.WARNING):
+        try:
+            raise _source_error()
+        except ValueError as source:
+            try:
+                raise UpstreamProtocolError("upstream connection failed: OSError") from source
+            except UpstreamProtocolError as exc:
+                if through_fail:
+                    handler._fail(Mock(), exc)
+                else:
+                    error_handler.log_failure(exc, "final", "request-1", "endpoint-1")
+    records = [record for record in caplog.records if record.name.startswith("model_georouter.")]
+    assert len(records) == 1
+    rendered = logging.Formatter("%(levelname)s %(message)s").format(records[0])
+    assert "upstream failure stage=final" in rendered
+    assert "req_id=request-1 endpoint=endpoint-1" in rendered
+    assert records[0].exc_info is None
+    _assert_no_secrets(rendered)
 
 
 @pytest.mark.parametrize("retryable", [True, False])
