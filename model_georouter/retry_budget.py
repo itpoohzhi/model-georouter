@@ -284,7 +284,7 @@ def _should_penalize(state: AttemptState, event: AttemptEvent) -> bool:
     if not event.has_endpoint:
         return False
     if event.kind == "protocol_error":
-        return state.single_proxy
+        return state.single_proxy or state.has_alternative
     if event.kind == "header_timeout":
         if state.single_proxy:
             return True
