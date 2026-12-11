@@ -121,7 +121,7 @@ def test_pure_transition_immutability_and_matrix():
     assert transition(dataclasses.replace(initial, penalize_on_header_timeout=False), ht).should_penalize is True
     assert transition(dataclasses.replace(initial, fallback_pool=""), event).status == "failed"
     multi = AttemptState(pool="route-multi", fallback_pool="", single_proxy=False, penalize_on_header_timeout=True)
-    assert transition(multi, event).should_penalize is False and transition(multi, ht).should_penalize is True
+    assert transition(multi, event).should_penalize is True and transition(multi, ht).should_penalize is True
     assert transition(dataclasses.replace(multi, penalize_on_header_timeout=False), ht).should_penalize is False
     expired = transition(initial, AttemptEvent("connect_error", deadline_expired=True, has_endpoint=True))
     assert (expired.status, expired.next_pool, expired.pool) == ("failed", "", "route-primary")
