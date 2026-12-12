@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from collections.abc import Callable, Mapping
@@ -257,14 +258,63 @@ def test_breaker_keys_are_pool_scoped() -> None:
     assert _breaker("up", "p1") is primary
 
 
-@pytest.mark.parametrize(("status", "opened"), [(400, False), (500, True)])
+@pytest.mark.parametrize(("status", "opened"), [(400, False), (429, False), (403, True), (500, True)])
 def test_client_errors_do_not_open_breaker(track, start_bridge, status, opened) -> None:
-    """F-005: 4xx (кроме 403/429) — вина клиента, breaker копит только серверные отказы."""
+    """F-005: 4xx, включая 429 (кроме 403), не размыкают общий route breaker."""
     up = track(HttpUpstream(lambda conn, _req: respond(conn, status, b"x")))
     bridge = start_bridge(make_config(up.port))
     for _ in range(3):
         _ = http_request(bridge.port, "POST", PATH, BODY)
     assert (_breaker_state(bridge) is BreakerState.OPEN) is opened
+
+
+def test_model_rate_limit_does_not_block_neighbor_model(track, start_bridge) -> None:
+    """Серия 429 одной модели не блокирует соседнюю модель на том же upstream/direct."""
+    limited = b'{"model":"deepseek-v4.1-flash-free"}'
+    neighbor = b'{"model":"iceman-free"}'
+    up = track(
+        HttpUpstream(
+            lambda conn, req: respond(
+                conn, 429 if json.loads(req.body)["model"] == "deepseek-v4.1-flash-free" else 200, b"x"
+            )
+        )
+    )
+    bridge = start_bridge(make_config(up.port))
+
+    for _ in range(5):
+        assert http_request(bridge.port, "POST", PATH, limited).status == 429
+    assert _breaker_state(bridge) is BreakerState.CLOSED
+    response = http_request(bridge.port, "POST", PATH, neighbor)
+    assert response.status == 200 and response.body == b"x"
+    assert [req.body for req in up.requests] == [limited] * 5 + [neighbor]
+
+
+@pytest.mark.parametrize("status", [400, 429])
+def test_client_error_half_open_probe_closes_shared_breaker(track, start_bridge, status) -> None:
+    """4xx кроме 403 подтверждает доступность HALF_OPEN-маршрута для соседних моделей."""
+    limited = b'{"model":"deepseek-v4.1-flash-free"}'
+    neighbor = b'{"model":"iceman-free"}'
+    up = track(
+        HttpUpstream(
+            lambda conn, req: respond(
+                conn, status if json.loads(req.body)["model"] == "deepseek-v4.1-flash-free" else 200, b"x"
+            )
+        )
+    )
+    bridge = start_bridge(make_config(up.port))
+    route = bridge.server.runtime_for(bridge.server.config_manager.get()).registry.resolve(PATH)
+    breaker = _breaker(route.upstream, "direct")
+    past = int(time.monotonic()) - breaker.cooldown_ticks
+    for _ in range(breaker.failure_threshold):
+        breaker.record_failure(now_tick=past)
+    assert _breaker_state(bridge) is BreakerState.HALF_OPEN
+
+    assert http_request(bridge.port, "POST", PATH, limited).status == status
+    assert _breaker_state(bridge) is BreakerState.CLOSED
+    assert breaker.half_open_inflight == 0
+    response = http_request(bridge.port, "POST", PATH, neighbor)
+    assert response.status == 200 and response.body == b"x"
+    assert [req.body for req in up.requests] == [limited, neighbor]
 
 
 def test_failure_recorded_without_replay_token(track, start_bridge) -> None:

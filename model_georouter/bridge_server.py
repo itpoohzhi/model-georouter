@@ -919,10 +919,12 @@ class _Handler(socketserver.BaseRequestHandler):
         srv, cfg = self._bridge, snapshot.server
         adapter = runtime.registry.get(route.adapter)
         ok, status = 200 <= head.status < 300, head.status
-        self._attempt_ok, breaker = ok, _breaker(route.upstream, self.pool_name, snapshot.server)
+        client_validation = 400 <= status < 500 and status != 403
+        self._attempt_ok, breaker = ok or client_validation, _breaker(route.upstream, self.pool_name, snapshot.server)
         if ok:
             breaker.record_success()
-        else: breaker.record_failure(int(time.monotonic()), client_validation=400 <= status < 500 and status not in (403, 429))  # fmt: skip
+        else:
+            breaker.record_failure(int(time.monotonic()), client_validation=client_validation)
         if adapter and adapter.wants_transform(route, head):
             body = bytearray()
             self._read_buffered_body(
