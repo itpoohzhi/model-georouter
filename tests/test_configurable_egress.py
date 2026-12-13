@@ -91,18 +91,18 @@ def test_cloudcode_license_403_skips_any_403_fallback(
     )
     bridge.prime_replay_tokens(10)
     response = http_request(bridge.port, "POST", "/cloudcode/v1internal:streamGenerateContent", BODY)
-    if kind == "license":
-        # лицензионный 403 на генерации гасится мягким SSE-ответом, а не уходит клиенту
-        assert response.status == 200
-        assert b"Retry" in response.body
-        assert bridge.server.metrics.snapshot().get("softened_403_license") == 1
-    else:
-        assert response.status == expected
-        assert response.body == (b"fallback" if expected == 200 else bodies[kind])
+    assert response.status == expected
+    assert response.body == (b"fallback" if expected == 200 else bodies[kind])
+    metrics = bridge.server.metrics.snapshot()
+    assert "softened_403_license" not in metrics
     assert len(fallback.requests) == fallback_calls
     assert bridge.server.geo_cache.is_blocked("cloudcode-pa", "test-model") is cached
     expected_license = (LICENSE_403_RETRIES + 1) if kind == "license" else 0
-    assert bridge.server.metrics.snapshot().get("classified_403_license", 0) == expected_license
+    assert metrics.get("classified_403_license", 0) == expected_license
+    if kind == "license":
+        assert len(direct.requests) == LICENSE_403_RETRIES + 1
+        assert metrics.get("retried_403_license", 0) == LICENSE_403_RETRIES
+        assert len(bridge.server.geo_cache) == 0
 
 
 LICENSE_BODY = b'{"error":{"code":403,"status":"PERMISSION_DENIED","message":"You do not have a valid license #3501"}}'
@@ -113,7 +113,7 @@ LICENSE_BODY = b'{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Yo
     [
         (2, 200, b"ok", 2),
         (LICENSE_403_RETRIES, 200, b"ok", LICENSE_403_RETRIES),
-        (LICENSE_403_RETRIES + 2, 200, b"", LICENSE_403_RETRIES),
+        (LICENSE_403_RETRIES + 2, 403, LICENSE_BODY, LICENSE_403_RETRIES),
     ],
 )
 def test_cloudcode_license_403_is_retried_on_generation_path(
@@ -145,15 +145,15 @@ def test_cloudcode_license_403_is_retried_on_generation_path(
     )
     bridge.prime_replay_tokens(10)
     response = http_request(bridge.port, "POST", "/cloudcode/v1internal:streamGenerateContent", BODY)
+    metrics = bridge.server.metrics.snapshot()
     assert response.status == expected_status
-    if expected_body:
-        assert response.body == expected_body
-    else:
-        # повторы исчерпаны — отдаём мягкий поток с пояснением вместо 403
-        assert b"Retry" in response.body
-        assert bridge.server.metrics.snapshot().get("softened_403_license") == 1
+    assert response.body == expected_body
     assert len(fallback.requests) == 0
-    assert bridge.server.metrics.snapshot().get("retried_403_license", 0) == retries
+    assert len(bridge.server.geo_cache) == 0
+    assert "softened_403_license" not in metrics
+    assert metrics.get("retried_403_license", 0) == retries
+    assert metrics.get("classified_403_license", 0) == min(fails, LICENSE_403_RETRIES + 1)
+    assert len(direct.requests) == min(fails + 1, LICENSE_403_RETRIES + 1)
 
 
 def test_cloudcode_license_403_not_retried_on_non_generation_path(track, start_bridge) -> None:
