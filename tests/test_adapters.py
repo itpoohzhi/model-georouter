@@ -228,6 +228,9 @@ class FakeProvider:
     def metrics_payload(self) -> dict[str, object]:
         return {"counters": {}}
 
+    def route_proof_payload(self, query: str) -> tuple[int, dict[str, object]]:
+        return 200, {"verified": True}
+
     def flush_cache(self) -> int:
         return 3
 
