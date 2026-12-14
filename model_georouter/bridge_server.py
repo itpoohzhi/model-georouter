@@ -85,6 +85,7 @@ from .retry_budget import (
     evaluate_replay_for_endpoint,
     transition,
 )
+from .route_proof import evaluate_route_proof
 from .upstream_state import UpstreamStateWriter
 from .v2_security import classify_head_error
 
@@ -407,6 +408,21 @@ class BridgeServer(socketserver.ThreadingTCPServer):
             "uptime_seconds": round(time.monotonic() - self.started_at, 3),
         }
 
+    def route_proof_payload(self, query: str) -> tuple[int, dict[str, object]]:
+        """Проверить маршрут по актуальному снимку без сетевого запроса и захвата пробы."""
+        snapshot = self.config_manager.get()
+        runtime = self.runtime_for(snapshot)
+        return evaluate_route_proof(
+            snapshot,
+            runtime.registry,
+            runtime.router,
+            self.geo_cache,
+            self.proxy_manager,
+            lambda up, pl: _breaker(up, pl, snapshot.server).allows(int(time.monotonic())),
+            self.config_manager.last_error,
+            query,
+        )
+
     def flush_cache(self) -> int:
         return self.geo_cache.flush()
 
@@ -690,7 +706,7 @@ class _Handler(socketserver.BaseRequestHandler):
         self.body_done = req.get("content-length") in (None, "0") and req.get("transfer-encoding") is None
         runtime = srv.runtime_for(snapshot)
         if srv.admin.matches(path):
-            status, payload, headers = srv.admin.handle(req.method, path, srv)
+            status, payload, headers = srv.admin.handle(req.method, path, srv, query)
             self._respond_json(sock, status, payload, headers, head_only=req.method == "HEAD")
             if not self.body_done:
                 self._drain(sock)
