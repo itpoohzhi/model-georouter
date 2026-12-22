@@ -48,9 +48,9 @@ def pool_key(tmp_path: Path) -> Path:
 
 
 def _config(
-    upstream_port: int, key_file: Path | str, *, enabled: bool = True, value: str = SESSION_VALUE
+    upstream_port: int, key_file: Path | str, *, enabled: bool = True, value: str = SESSION_VALUE, **extra: Any
 ) -> dict[str, Any]:
-    config = pool_config(upstream_port, key_file)
+    config = pool_config(upstream_port, key_file, **extra)
     config["adapters"]["opencode-pool"].update(session_header_enabled=enabled, session_header_value=value)
     return config
 
@@ -511,6 +511,75 @@ def test_pool_session_sentinels_absent_from_diagnostics(
     for surface in surfaces:
         for sentinel in (SESSION_VALUE, SESSION_KEY):
             assert sentinel not in surface
+
+
+def test_pool_session_500_replay_and_trace_boundaries(track, pool_key: Path, monkeypatch, caplog) -> None:
+    """При upstream 500 replay-facts не содержат секретов, запрет evaluator исключает повтор."""
+    caplog.set_level(logging.INFO, logger=bridge_server.LOGGER.name)
+    upstream = track(HttpUpstream(lambda conn, _req: respond(conn, 500, b'{"error": "synthetic failure"}')))
+    fallback = track(HttpUpstream(lambda conn, _req: respond(conn, 200, b"fallback")))
+    proxy = track(FakeConnectProxy(target=("127.0.0.1", fallback.port)))
+    facts_calls: list[dict[str, object]] = []
+    consume_calls = []
+
+    def replay_spy(facts):
+        facts_calls.append(facts)
+        return {"replay_allowed": False}
+
+    def consume_spy(*args, **kwargs):
+        consume_calls.append((args, kwargs))
+        return False
+
+    monkeypatch.setattr(bridge_server, "evaluate_replay_for_endpoint", replay_spy)
+    monkeypatch.setattr(bridge_server, "consume_live_retry", consume_spy)
+    bridge = track(
+        BridgeHarness(
+            _config(
+                upstream.port,
+                pool_key,
+                enabled=True,
+                value=SESSION_VALUE,
+                failover=True,
+                pools={"route-nl": {"type": "http_connect", "proxies": [f"http://127.0.0.1:{proxy.port}"]}},
+                geo_fallback_pool="route-nl",
+            )
+        )
+    )
+    bridge.prime_replay_tokens()
+    assert bridge.server.config_manager.get().failover.enabled
+    before = bridge.server.metrics.snapshot()
+    response = _serve_once(bridge, _request_head([]))
+    after = bridge.server.metrics.snapshot()
+    assert response.status == 500
+    assert len(upstream.requests) == 1
+    _assert_session_values(upstream.requests[0].raw_head, (SESSION_VALUE,))
+    assert upstream.requests[0].headers["authorization"] == f"Bearer {SESSION_KEY}"
+    assert proxy.connects == [] and fallback.requests == []
+    assert len(facts_calls) == 1
+    assert facts_calls[0]["endpoint"] == f"{POOL_PREFIX}/chat/completions"
+    assert facts_calls[0]["status_code"] == 500
+    assert consume_calls == []
+    assert after.get("replays", 0) == before.get("replays", 0)
+    _assert_only_counter({name: after.get(name, 0) - before.get(name, 0) for name in COUNTERS}, "injected")
+    request_logs = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == bridge_server.LOGGER.name
+        and record.getMessage().startswith(f"request method=POST path={POOL_PREFIX}/chat/completions ")
+    ]
+    assert len(request_logs) == 1
+    assert "status=500" in request_logs[0]
+    # Поиск trace/telemetry/span в model_georouter: отдельного trace-хранилища нет;
+    # _log_request пишет в LOGGER, файловый обработчик сохраняет те же записи.
+    # Помимо лога проверяем метрики и доступные диагностические admin-ответы.
+    surfaces = [*request_logs, caplog.text, response.raw.decode("utf-8", "replace"), json.dumps(after)]
+    for path in ("/health", "/metrics", "/route-proof"):
+        diagnostic = http_request(bridge.port, "GET", path)
+        surfaces.append(diagnostic.raw.decode("utf-8", "replace"))
+    surfaces.extend(json.dumps(facts, default=str) for facts in facts_calls)
+    for surface in surfaces:
+        assert SESSION_VALUE not in surface
+        assert SESSION_KEY not in surface
 
 
 def test_pool_session_snapshot_survives_reload_during_request(
