@@ -356,6 +356,36 @@ def test_pool_route_expands_home_in_key_file(resources: list, tmp_path: Path, mo
     assert upstream.requests[0].headers.get("authorization") == "Bearer HOME-POOL-KEY"
 
 
+def test_pool_route_kill_switch_via_hot_reload(resources: list, tmp_path: Path, pool_key: Path) -> None:
+    """Kill-switch: удаление opencode-pool из конфиг-файла + hot-reload -> 404 без рестарта; /go/v1 жив."""
+    from model_georouter.bridge_server import BridgeServer
+    from model_georouter.config import ConfigManager
+
+    upstream = make_upstream(resources)
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(pool_config(upstream.port, pool_key)), encoding="utf-8")
+    server = BridgeServer(ConfigManager(path=config_path, poll_interval=0.0))
+    thread = server.start_background()
+
+    class _ServerCloser:
+        def close(self) -> None:
+            server.stop()
+            thread.join(1.0)
+
+    resources.append(_ServerCloser())
+    port = server.server_address[1]
+    active = http_request(port, "POST", f"{POOL_PREFIX}/chat/completions", b"{}", dict(STALE_HEADERS))
+    assert active.status == 200, active.raw
+    config_path.write_text(json.dumps(make_config(upstream.port)), encoding="utf-8")
+    assert server.config_manager.reload_if_changed() is True
+    off = http_request(port, "POST", f"{POOL_PREFIX}/chat/completions", b"{}", dict(STALE_HEADERS))
+    assert off.status == 404, off.raw
+    assert len(upstream.requests) == 1, "после kill-switch не должно быть новых upstream-запросов"
+    legacy = http_request(port, "POST", "/go/v1/chat/completions", b"{}", {"Authorization": "Bearer CLIENT-KEY"})
+    assert legacy.status == 200, legacy.raw
+    assert upstream.requests[-1].headers.get("authorization") == "Bearer CLIENT-KEY"
+
+
 # ─────────────────────────── R8: конкурентность при ротации ───────────────────────────
 
 
@@ -380,14 +410,20 @@ def test_pool_route_concurrent_rotation(resources: list, tmp_path: Path, pool_ke
             outcomes.append(result)
 
     stop_rotating = threading.Event()
+    rotation_errors: list[str] = []
+    rotations = {"n": 0}
 
     def rotator() -> None:
         i = 0
-        while not stop_rotating.is_set():
-            replacement = tmp_path / f"pool.key.{i}"
-            write_key(replacement, "POOL-KEY-B" if i % 2 else "POOL-KEY-A")
-            os.replace(replacement, pool_key)
-            i += 1
+        try:
+            while not stop_rotating.is_set():
+                replacement = tmp_path / f"pool.key.{i}"
+                write_key(replacement, "POOL-KEY-B" if i % 2 else "POOL-KEY-A")
+                os.replace(replacement, pool_key)
+                rotations["n"] += 1
+                i += 1
+        except Exception as exc:  # noqa: BLE001 — фиксируем, а не глотаем
+            rotation_errors.append(f"{type(exc).__name__}: {exc}")
 
     rotate_thread = threading.Thread(target=rotator)
     rotate_thread.start()
@@ -400,6 +436,8 @@ def test_pool_route_concurrent_rotation(resources: list, tmp_path: Path, pool_ke
     finally:
         stop_rotating.set()
         rotate_thread.join()
+    assert not rotation_errors, rotation_errors[:5]
+    assert rotations["n"] > 0, "ротация не выполнялась — тест не провоцировал гонку"
     assert len(outcomes) == 16, outcomes
     assert not [o for o in outcomes if o.startswith("error:")], outcomes
     statuses = sorted(set(outcomes))

@@ -8,10 +8,20 @@ dedicated prefix `/pool-go/v1/*` that mirrors the built-in `/go/v1/*` paths, but
 request reads the current key **fresh from a configurable file** and substitutes it into the
 outgoing `Authorization` header. The incoming cached `Authorization` (and any other
 credential header) is ignored and stripped. Rotation takes effect on the very next request —
-no gateway restart, no client restart. Rotate the key **atomically**: write the new value to a
-temporary file next to the key (`mode 0600`) and `rename()` it over the key file. Rewriting the
-file in place can expose a truncated/partial value mid-write; the reader's strict checks make
-such a value a local 503 (fail-closed), never a partial key upstream.
+no gateway restart, no client restart.
+
+### Rotation contract (read this before rotating)
+
+The **supported** rotation procedure is atomic: write the new value to a temporary file next
+to the key (`mode 0600`) and `rename()` it over the key file. With atomic rename the reader
+opens either the old or the new file — there is no window with a partial value.
+
+**Rewriting the key file in place is unsupported.** The reader's consistency checks
+(single `fstat` + single `read` with size comparison) turn most torn states into a local 503
+(`fail-closed`), but they cannot distinguish a paused in-place writer that has already
+written a *valid ASCII prefix* from a complete key: such a truncated prefix can briefly be
+accepted and sent upstream. This is a property of any in-place rewrite, not of this reader;
+use atomic rotation and the window does not exist.
 
 ## Configuration (opt-in, off by default)
 
@@ -64,7 +74,7 @@ Strict invariants (validated on load and on every hot-reload, and by
 The key value never appears in logs, error messages, metrics, admin endpoints
 (`/health`, `/metrics`, `/route-proof`) or `argv`. Only fixed reason codes
 (`open_failed`, `not_regular`, `not_private`, `wrong_owner`, `empty`, `too_large`,
-`read_failed`, `invalid_format`, `invalid_request`) are counted in metrics
+`read_failed`, `close_failed`, `invalid_format`, `invalid_request`) are counted in metrics
 (`pool_key_ok`, `pool_key_unavailable_<reason>`).
 
 ## Kill-switch

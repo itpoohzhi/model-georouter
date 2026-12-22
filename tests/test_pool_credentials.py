@@ -48,7 +48,6 @@ def reason(result: tuple[Secret, None] | tuple[None, PoolKeyFailure]) -> str:
 
 
 def test_read_secret_happy_path(key_file: Path) -> None:
-
     require_pool_credentials_module()
     assert ok(read_secret(str(key_file))) == "POOL-KEY-ONE"
 
@@ -151,6 +150,24 @@ def test_read_failure_is_terminal(key_file: Path, monkeypatch: pytest.MonkeyPatc
         raise OSError("read failed (simulated)")
 
     monkeypatch.setattr(os, "read", failing_read)
+    assert reason(read_secret(str(key_file))) == "read_failed"
+
+
+def test_size_mismatch_between_fstat_and_read_is_terminal(key_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """In-place перезапись между fstat и read (len(data) != st_size) — read_failed, fail-closed.
+
+    Это единственный tear-случай in-place записи, который читатель обязан ловить;
+    приостановленный валидный префикс принципиально неотличим от полного ключа
+    (см. Rotation contract в docs/pool-go.md) — поэтому ротация только атомарная.
+    """
+    require_pool_credentials_module()
+    real_read = os.read
+
+    def torn_read(fd: int, n: int) -> bytes:
+        data = real_read(fd, n)
+        return data[:-1] if len(data) > 1 else data  # writer усёк файл после fstat
+
+    monkeypatch.setattr(os, "read", torn_read)
     assert reason(read_secret(str(key_file))) == "read_failed"
 
 
