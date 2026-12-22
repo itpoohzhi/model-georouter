@@ -14,6 +14,7 @@ from .errors import (
     EgressConnectError,
     EgressTimeoutError,
     NotFoundError,
+    PoolKeyUnavailableError,
     SlotsExhaustedError,
     UpstreamProtocolError,
     UpstreamTimeoutError,
@@ -122,6 +123,16 @@ class ErrorHandler:
             )
 
     def convert(self, exc: BaseException) -> ErrorResponse:
+        if isinstance(exc, PoolKeyUnavailableError):
+            # Fail-closed отказ ключа пула: локальный 503, без upstream, без деталей причины наружу.
+            return self.build(
+                503,
+                "pool_key_unavailable",
+                "pool key is not available",
+                retryable=True,
+                headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
+                extra={"retry_after_seconds": RETRY_AFTER_SECONDS},
+            )
         if isinstance(exc, AllProxiesPenalizedError):
             return self.build(502, "proxy_unavailable", str(exc), retryable=True)
         if isinstance(exc, EgressTimeoutError):
