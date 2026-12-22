@@ -8,7 +8,10 @@ dedicated prefix `/pool-go/v1/*` that mirrors the built-in `/go/v1/*` paths, but
 request reads the current key **fresh from a configurable file** and substitutes it into the
 outgoing `Authorization` header. The incoming cached `Authorization` (and any other
 credential header) is ignored and stripped. Rotation takes effect on the very next request —
-no gateway restart, no client restart.
+no gateway restart, no client restart. Rotate the key **atomically**: write the new value to a
+temporary file next to the key (`mode 0600`) and `rename()` it over the key file. Rewriting the
+file in place can expose a truncated/partial value mid-write; the reader's strict checks make
+such a value a local 503 (fail-closed), never a partial key upstream.
 
 ## Configuration (opt-in, off by default)
 

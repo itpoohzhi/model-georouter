@@ -360,16 +360,24 @@ def test_pool_route_expands_home_in_key_file(resources: list, tmp_path: Path, mo
 
 
 def test_pool_route_concurrent_rotation(resources: list, tmp_path: Path, pool_key: Path) -> None:
-    """Параллельные запросы при ротации: только 200 с валидным ключом или 503; без 502 и обрывов."""
+    """Параллельные запросы при ротации: только 200 с валидным ключом или 503; без 502 и обрывов.
+
+    Исключения рабочих потоков фиксируются: тест требует полноту (16/16 исходов)
+    и отсутствие ошибок транспорта у клиента.
+    """
     upstream = make_upstream(resources)
     bridge = make_bridge(resources, pool_config(upstream.port, pool_key))
-    statuses: list[int] = []
+    outcomes: list[str] = []
     lock = threading.Lock()
 
     def one() -> None:
-        response = http_request(bridge.port, "POST", f"{POOL_PREFIX}/chat/completions", b"{}", dict(STALE_HEADERS))
+        try:
+            response = http_request(bridge.port, "POST", f"{POOL_PREFIX}/chat/completions", b"{}", dict(STALE_HEADERS))
+            result = str(response.status)
+        except Exception as exc:  # noqa: BLE001 — исход фиксируем, а не глотаем
+            result = f"error:{type(exc).__name__}"
         with lock:
-            statuses.append(response.status)
+            outcomes.append(result)
 
     stop_rotating = threading.Event()
 
@@ -392,7 +400,10 @@ def test_pool_route_concurrent_rotation(resources: list, tmp_path: Path, pool_ke
     finally:
         stop_rotating.set()
         rotate_thread.join()
-    assert set(statuses) <= {200, 503}, sorted(set(statuses))
-    assert 200 in statuses
+    assert len(outcomes) == 16, outcomes
+    assert not [o for o in outcomes if o.startswith("error:")], outcomes
+    statuses = sorted(set(outcomes))
+    assert set(statuses) <= {"200", "503"}, statuses
+    assert "200" in statuses, statuses
     for request in upstream.requests:
         assert request.headers.get("authorization") in ("Bearer POOL-KEY-A", "Bearer POOL-KEY-B")

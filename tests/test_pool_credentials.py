@@ -17,8 +17,8 @@ except ModuleNotFoundError:  # pragma: no cover — только на дерев
     _MODULE_MISSING = True
 
 
-@pytest.fixture(autouse=True)
-def _require_pool_credentials_module() -> None:
+def require_pool_credentials_module() -> None:
+    """На базовом дереве модуля нет: падение в теле теста (behavioral red), не в setup."""
     if _MODULE_MISSING:
         pytest.fail("model_georouter.pool_credentials is missing (behavioral red on base tree)")
 
@@ -48,11 +48,15 @@ def reason(result: tuple[Secret, None] | tuple[None, PoolKeyFailure]) -> str:
 
 
 def test_read_secret_happy_path(key_file: Path) -> None:
+
+    require_pool_credentials_module()
     assert ok(read_secret(str(key_file))) == "POOL-KEY-ONE"
 
 
 def test_size_boundaries(tmp_path: Path) -> None:
     """Лимит 8192 байт: файл ровно лимита принят, сверх лимита — `too_large`."""
+
+    require_pool_credentials_module()
     for size, expected in ((0, "empty"), (1, None), (POOL_KEY_LIMIT - 1, None), (POOL_KEY_LIMIT, None)):
         path = tmp_path / f"k{size}"
         write_key(path, "x" * size)
@@ -66,6 +70,8 @@ def test_size_boundaries(tmp_path: Path) -> None:
 
 def test_fail_closed_matrix(tmp_path: Path) -> None:
     """Каждый отказ источника различим и терминален."""
+
+    require_pool_credentials_module()
     assert reason(read_secret(str(tmp_path / "missing"))) == "open_failed"
     wide = tmp_path / "wide"
     write_key(wide, "abc", mode=0o644)
@@ -89,6 +95,8 @@ def test_strict_format(tmp_path: Path) -> None:
     Unicode-пробелы на границах (NBSP/U+2028 до/после токена) — invalid_format, а не
     молчаливо обрезанная граница: обрезается только ASCII-whitespace.
     """
+
+    require_pool_credentials_module()
     for name, content, expected in (
         ("space", "abc def", "invalid_format"),
         ("nul", "ab\x00c", "invalid_format"),
@@ -116,11 +124,40 @@ def test_strict_format(tmp_path: Path) -> None:
 
 def test_open_failure_on_nul_path(tmp_path: Path) -> None:
     """Путь с NUL (ValueError из os.open) — отказ источника, а не внутренняя ошибка."""
+
+    require_pool_credentials_module()
     assert reason(read_secret(str(tmp_path / "bad\x00path"))) == "open_failed"
+
+
+def test_wrong_owner_is_terminal(key_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Файл чужого владельца (st_uid != euid) — отказ источника wrong_owner, fail-closed."""
+
+    require_pool_credentials_module()
+    real_geteuid = os.geteuid
+
+    def other_euid() -> int:
+        return real_geteuid() + 1
+
+    monkeypatch.setattr(os, "geteuid", other_euid)
+    assert reason(read_secret(str(key_file))) == "wrong_owner"
+
+
+def test_read_failure_is_terminal(key_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """OSError из os.read — отказ источника read_failed, без второго чтения и без fallback."""
+
+    require_pool_credentials_module()
+
+    def failing_read(fd: int, n: int) -> bytes:
+        raise OSError("read failed (simulated)")
+
+    monkeypatch.setattr(os, "read", failing_read)
+    assert reason(read_secret(str(key_file))) == "read_failed"
 
 
 def test_close_failure_is_terminal(key_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """OSError из os.close отменяет даже подготовленный результат: fail-closed, reason close_failed."""
+
+    require_pool_credentials_module()
     real_open, real_close = os.open, os.close
     opened: set[int] = set()
 
@@ -148,6 +185,8 @@ def test_close_failure_is_terminal(key_file: Path, monkeypatch: pytest.MonkeyPat
 
 def test_secret_never_in_repr_or_exception(key_file: Path) -> None:
     """Значение ключа не появляется в repr/str секрета и исключения отказа."""
+
+    require_pool_credentials_module()
     secret, _ = read_secret(str(key_file))
     assert "POOL-KEY-ONE" not in repr(secret) and "POOL-KEY-ONE" not in str(secret)
     _, failure = read_secret(str(key_file.parent / "missing"))
@@ -158,6 +197,8 @@ def test_secret_never_in_repr_or_exception(key_file: Path) -> None:
 
 def test_exactly_one_read_per_call(key_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """На один вызов — ровно один `os.read` (fresh read, без повторных чтений)."""
+
+    require_pool_credentials_module()
     calls = {"n": 0}
     real_read = os.read
 
@@ -172,6 +213,8 @@ def test_exactly_one_read_per_call(key_file: Path, monkeypatch: pytest.MonkeyPat
 
 def test_atomic_rotation_no_partial_reads(tmp_path: Path) -> None:
     """Ротация через os.replace: конкурентные читатели видят только полные ключи A/B."""
+
+    require_pool_credentials_module()
     rot = tmp_path / "rot"
     tmp_a, tmp_b = tmp_path / "rot.a", tmp_path / "rot.b"
     write_key(tmp_a, "KEY-A")
@@ -207,6 +250,8 @@ def test_atomic_rotation_no_partial_reads(tmp_path: Path) -> None:
 
 def test_read_latency_benchmark(tmp_path: Path) -> None:
     """Средний overhead fresh-чтения на dummy-файле укладывается в 1 мс."""
+
+    require_pool_credentials_module()
     path = tmp_path / "bench"
     write_key(path, "B" * 64)
     assert ok(read_secret(str(path))) == "B" * 64
@@ -220,6 +265,8 @@ def test_read_latency_benchmark(tmp_path: Path) -> None:
 
 def test_concurrent_burst_808(tmp_path: Path) -> None:
     """808 конкурентных чтений без блокировок: 0 отказов."""
+
+    require_pool_credentials_module()
     path = tmp_path / "burst"
     write_key(path, "KEY-" + "x" * 40)
     results: list[str] = []
