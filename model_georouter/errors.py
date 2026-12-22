@@ -69,3 +69,15 @@ class UpstreamTimeoutError(BridgeError):
 
 class UpstreamProtocolError(BridgeError):
     """Upstream оборвал соединение или прислал некорректный ответ до начала ответа клиенту."""
+
+
+class PoolKeyUnavailableError(BridgeError):
+    """Ключ пула недоступен: локальный fail-closed отказ без обращения к upstream.
+
+    Наружу отдаётся только безопасный код причины; путь к файлу и значение ключа
+    в сообщение не попадают.
+    """
+
+    def __init__(self, reason: str):
+        super().__init__(f"pool key unavailable: {reason}")
+        self.reason = reason
