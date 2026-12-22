@@ -85,6 +85,32 @@ def test_session_header_guard_foreign_snapshot(fields):
     assert SESSION_SENTINEL not in str(exc_info.value)
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"session_header_enabled": 0},
+        {"session_header_enabled": None},
+        {"session_header_value": None},
+        {"session_header_value": 123},
+    ],
+)
+def test_session_header_guard_foreign_snapshot_types(fields):
+    """Типы дефолтных полей проверяются и у чужого адаптера в готовом снимке."""
+    bridge = _session_bridge({})
+    adapters = dict(bridge.adapters)
+    adapters["opencode"] = replace(adapters["opencode"], **fields)
+    with pytest.raises(ConfigError, match="session_header"):
+        cg.validate_pool_go_adapter(replace(bridge, adapters=adapters))
+
+
+def test_session_header_guard_foreign_snapshot_defaults():
+    """Валидные дефолты чужого адаптера допустимы в разобранном снимке."""
+    bridge = _session_bridge({})
+    adapters = dict(bridge.adapters)
+    adapters["opencode"] = replace(adapters["opencode"], session_header_enabled=False, session_header_value="")
+    assert cg.validate_pool_go_adapter(replace(bridge, adapters=adapters)) is None
+
+
 def test_session_header_guard_requires_key_file():
     bridge = _session_bridge({"session_header_enabled": True, "session_header_value": SESSION_SENTINEL})
     adapters = dict(bridge.adapters)

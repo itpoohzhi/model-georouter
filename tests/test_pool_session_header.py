@@ -12,8 +12,18 @@ import pytest
 
 from model_georouter import bridge_server
 from model_georouter.bridge_server import BridgeServer, build_upstream_request
-from model_georouter.config import ConfigManager
-from tests.helpers import BridgeHarness, HttpUpstream, RawResponse, http_request, parse_response, respond
+from model_georouter.config import ConfigManager, UpstreamConfig, parse_config
+from model_georouter.http_wire import connection_tokens, parse_request_head
+from model_georouter.route_proof import compute_route_generation
+from tests.helpers import (
+    BridgeHarness,
+    FakeConnectProxy,
+    HttpUpstream,
+    RawResponse,
+    http_request,
+    parse_response,
+    respond,
+)
 from tests.test_pool_go_route import pool_config, write_key
 
 POOL_PREFIX = "/pool-go/v1"
@@ -45,7 +55,7 @@ def _config(
     return config
 
 
-def _session_fields(raw: bytes) -> list[tuple[bytes, bytes]]:
+def _session_fields(raw: bytes) -> list[list[bytes]]:
     """Вернуть все пары x-opencode-session без нормализации регистра и значения."""
     head = raw.partition(b"\r\n\r\n")[0]
     return [
@@ -98,6 +108,15 @@ def _serve_once(bridge: BridgeHarness, request: bytes) -> RawResponse:
                 break
             chunks.append(data)
     return parse_response(b"".join(chunks))
+
+
+class _FileConfigBridgeHarness(BridgeHarness):
+    """Мост с файловым менеджером и штатным закрытием тестового помощника."""
+
+    def __init__(self, path: Path) -> None:
+        self.server = BridgeServer(ConfigManager(path=path, poll_interval=0.0))
+        self.thread = self.server.start_background()
+        self.port = self.server.server_address[1]
 
 
 def _assert_session_values(raw: bytes, expected: tuple[str, ...]) -> None:
@@ -213,6 +232,12 @@ def test_raw_upstream_session_matrix(
             id="proxy-connection",
         ),
         pytest.param(
+            [("Proxy-Connection", "keep-alive, x-opencode-session")],
+            "hop_by_hop",
+            (),
+            id="proxy-connection-absent-session",
+        ),
+        pytest.param(
             [("X-OpEnCoDe-SeSsIoN", ""), ("Connection", "keep-alive")],
             "client_passed",
             ("",),
@@ -273,7 +298,9 @@ def test_raw_upstream_session_connection_variants(
         ),
     ],
 )
-def test_client_session_is_forwarded_byte_for_byte(track, pool_key: Path, lines, expected: bytes) -> None:
+def test_client_session_raw_lines_preserve_case_order_and_normalized_values(
+    track, pool_key: Path, lines, expected: bytes
+) -> None:
     """Существующий цикл переносит пары клиента без переписывания значения и дубликатов."""
     upstream = track(HttpUpstream(lambda conn, _req: respond(conn, 200, b"{}", {"Content-Type": "application/json"})))
     bridge = track(BridgeHarness(_config(upstream.port, pool_key)))
@@ -282,8 +309,12 @@ def test_client_session_is_forwarded_byte_for_byte(track, pool_key: Path, lines,
 
     assert response.status == 200, response.raw
     raw = upstream.requests[0].raw_head
-    assert expected in raw
-    assert len(_session_fields(raw)) == len(expected.split(b"\r\n"))
+    session_lines = [
+        line
+        for line in raw.partition(b"\r\n\r\n")[0].split(b"\r\n")[1:]
+        if line.partition(b":")[0].lower() == b"x-opencode-session"
+    ]
+    assert session_lines == expected.split(b"\r\n")
     assert SESSION_VALUE.encode() not in raw
     _assert_only_counter(bridge.server.metrics.snapshot(), "client_passed")
 
@@ -318,6 +349,7 @@ def test_pool_session_hot_reload(track, tmp_path: Path, pool_key: Path) -> None:
     for index, (enabled, value, expected, counter) in enumerate(
         [
             (True, SESSION_VALUE, (SESSION_VALUE,), "injected"),
+            (True, "SYNTHETIC-SESSION-B", ("SYNTHETIC-SESSION-B",), "injected"),
             (False, SESSION_VALUE, (), "disabled"),
             (True, "SYNTHETIC-SESSION-B", ("SYNTHETIC-SESSION-B",), "injected"),
         ]
@@ -338,12 +370,92 @@ def test_pool_session_hot_reload(track, tmp_path: Path, pool_key: Path) -> None:
         _assert_only_counter({name: after.get(name, 0) - before.get(name, 0) for name in COUNTERS}, counter)
 
 
-@pytest.mark.parametrize("path", ["/go/v1/chat/completions", "/v1/chat/completions", "/zen/v1/x"])
+@pytest.mark.parametrize("change", ["invalid-value", "flag-typo", "value-typo"])
+def test_pool_session_reload_atomicity(track, tmp_path: Path, pool_key: Path, caplog, change: str) -> None:
+    """Reload сохраняет весь прежний снимок при ошибке, опечатка флага выключает фичу."""
+    upstream = track(HttpUpstream(lambda conn, _req: respond(conn, 200, b"{}")))
+    config = _config(upstream.port, pool_key)
+    config["server"]["body_timeout"] = 31
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    manager = ConfigManager(path=config_path, poll_interval=0.0)
+    server = BridgeServer(manager)
+    thread = server.start_background()
+
+    class ServerCloser:
+        def close(self) -> None:
+            server.stop()
+            thread.join(1.0)
+
+    track(ServerCloser())
+    assert http_request(server.server_address[1], "POST", f"{POOL_PREFIX}/chat/completions", b"{}").status == 200
+    _assert_session_values(upstream.requests[-1].raw_head, (SESSION_VALUE,))
+    before_snapshot = manager.get()
+    config["server"]["body_timeout"] = 47
+    adapter = config["adapters"]["opencode-pool"]
+    sentinel = "SYNTHETIC-REJECTED-SESSION"
+    if change == "invalid-value":
+        adapter["session_header_value"] = sentinel + "\n"
+    elif change == "flag-typo":
+        adapter["session_header_enabeld"] = adapter.pop("session_header_enabled")
+    else:
+        adapter["session_header_vaule"] = adapter.pop("session_header_value")
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    accepted = change == "flag-typo"
+    assert manager.reload_if_changed() is accepted
+    assert manager.get().server.body_timeout == (47 if accepted else 31)
+    if not accepted:
+        assert manager.get() is before_snapshot
+        assert manager.last_error is not None
+    before = server.metrics.snapshot()
+    assert http_request(server.server_address[1], "POST", f"{POOL_PREFIX}/chat/completions", b"{}").status == 200
+    _assert_session_values(upstream.requests[-1].raw_head, () if accepted else (SESSION_VALUE,))
+    after = server.metrics.snapshot()
+    _assert_only_counter(
+        {name: after.get(name, 0) - before.get(name, 0) for name in COUNTERS},
+        "disabled" if accepted else "injected",
+    )
+    assert sentinel not in caplog.text
+    assert sentinel not in (manager.last_error or "")
+
+
+@pytest.mark.parametrize("enabled, value", [(False, ""), (False, "SYNTHETIC-SESSION-B"), (True, "SYNTHETIC-SESSION-B")])
+def test_pool_session_route_generation(pool_key: Path, enabled: bool, value: str) -> None:
+    """Поля подстановки не меняют отпечаток маршрутизации."""
+    before = parse_config(_config(12345, pool_key))
+    after = parse_config(_config(12345, pool_key, enabled=enabled, value=value))
+    assert compute_route_generation(before) == compute_route_generation(after)
+
+
+@pytest.mark.parametrize("failure", ["missing-key", "query"])
+@pytest.mark.parametrize("enabled, counter", [(False, "disabled"), (True, "injected")])
+def test_pool_session_preflight_counter(track, pool_key: Path, failure: str, enabled: bool, counter: str) -> None:
+    """Отказ preflight учитывает ровно одну классификацию запроса без клиентской сессии."""
+    upstream = track(HttpUpstream(lambda conn, _req: respond(conn, 200, b"{}")))
+    bridge = track(BridgeHarness(_config(upstream.port, pool_key, enabled=enabled)))
+    if failure == "missing-key":
+        pool_key.unlink()
+    path = f"{POOL_PREFIX}/chat/completions" + ("?test=1" if failure == "query" else "")
+    before = bridge.server.metrics.snapshot()
+    response = _serve_once(bridge, _request_head([], path=path))
+    assert response.status == 503
+    after = bridge.server.metrics.snapshot()
+    _assert_only_counter({name: after.get(name, 0) - before.get(name, 0) for name in COUNTERS}, counter)
+    assert not upstream.requests
+
+
+@pytest.mark.parametrize("path", ["/go/v1/chat/completions", "/v1/chat/completions", "/zen/v1/x", "/cloudcode/v1/x"])
 def test_non_pool_session_header_golden(track, pool_key: Path, path: str) -> None:
     """Включение pool-сессии не меняет сырую голову и счётчики не-pool маршрутов."""
     upstream = track(HttpUpstream(lambda conn, _req: respond(conn, 200, b"{}")))
-    baseline = track(BridgeHarness(pool_config(upstream.port, pool_key)))
-    enabled = track(BridgeHarness(_config(upstream.port, pool_key, enabled=True, value=SESSION_VALUE)))
+    proxy = track(FakeConnectProxy())
+    baseline_config = pool_config(upstream.port, pool_key)
+    enabled_config = _config(upstream.port, pool_key, enabled=True, value=SESSION_VALUE)
+    for config in (baseline_config, enabled_config):
+        config["upstreams"]["cloudcode-pa"] = {"host": "127.0.0.1", "port": upstream.port, "use_tls": False}
+        config["pools"].setdefault("route-de", {"type": "http_connect", "proxies": [f"http://127.0.0.1:{proxy.port}"]})
+    baseline = track(BridgeHarness(baseline_config))
+    enabled = track(BridgeHarness(enabled_config))
     heads: list[bytes] = []
     statuses: list[int] = []
     for bridge in (baseline, enabled):
@@ -359,14 +471,29 @@ def test_non_pool_session_header_golden(track, pool_key: Path, path: str) -> Non
 
 
 def test_pool_session_sentinels_absent_from_diagnostics(
-    track, pool_key: Path, caplog: pytest.LogCaptureFixture
+    track, tmp_path: Path, pool_key: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Сессия и ключ не попадают в логи, admin-ответы, имена метрик и тело ответа."""
     caplog.set_level(logging.DEBUG)
     upstream = track(HttpUpstream(lambda conn, _req: respond(conn, 200, b'{"ok": true}')))
-    bridge = track(BridgeHarness(_config(upstream.port, pool_key)))
+    config = _config(upstream.port, pool_key)
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    bridge = track(_FileConfigBridgeHarness(config_path))
+    calls = []
+
+    def forbidden_lookup(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError("Pool не должен обращаться к metadata-cache")
+
+    monkeypatch.setattr(bridge.server.metadata_cache, "lookup_or_acquire", forbidden_lookup)
+    config["adapters"]["opencode-pool"]["session_header_value"] = SESSION_VALUE + "\n" + SESSION_KEY
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    assert bridge.server.config_manager.reload_if_changed() is False
+    assert bridge.server.config_manager.last_error
     response = _serve_once(bridge, _request_head([]))
     assert response.status == 200
+    assert calls == []
     _assert_session_values(upstream.requests[0].raw_head, (SESSION_VALUE,))
     assert upstream.requests[0].headers["authorization"] == f"Bearer {SESSION_KEY}"
     health = http_request(bridge.port, "GET", "/health")
@@ -374,6 +501,8 @@ def test_pool_session_sentinels_absent_from_diagnostics(
     assert health.status == metrics.status == 200
     surfaces = [
         caplog.text,
+        bridge.server.config_manager.last_error or "",
+        response.raw.decode("utf-8", "replace"),
         health.raw.decode("utf-8", "replace"),
         metrics.raw.decode("utf-8", "replace"),
         "\n".join(bridge.server.metrics.snapshot()),
@@ -382,3 +511,61 @@ def test_pool_session_sentinels_absent_from_diagnostics(
     for surface in surfaces:
         for sentinel in (SESSION_VALUE, SESSION_KEY):
             assert sentinel not in surface
+
+
+def test_pool_session_snapshot_survives_reload_during_request(
+    track, tmp_path: Path, pool_key: Path, monkeypatch
+) -> None:
+    """Reload перед сборкой головы влияет только на следующий логический запрос."""
+    upstream = track(HttpUpstream(lambda conn, _req: respond(conn, 200, b"{}")))
+    config = _config(upstream.port, pool_key)
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    bridge = track(_FileConfigBridgeHarness(config_path))
+    reloaded = []
+
+    def reload_before_build(*args, **kwargs):
+        if not reloaded:
+            config["adapters"]["opencode-pool"]["session_header_value"] = "SYNTHETIC-SESSION-B"
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            assert bridge.server.config_manager.reload_if_changed() is True
+            reloaded.append(True)
+        return build_upstream_request(*args, **kwargs)
+
+    monkeypatch.setattr(bridge_server, "build_upstream_request", reload_before_build)
+    for value in (SESSION_VALUE, "SYNTHETIC-SESSION-B"):
+        before = bridge.server.metrics.snapshot()
+        assert _serve_once(bridge, _request_head([])).status == 200
+        _assert_session_values(upstream.requests[-1].raw_head, (value,))
+        after = bridge.server.metrics.snapshot()
+        _assert_only_counter({name: after.get(name, 0) - before.get(name, 0) for name in COUNTERS}, "injected")
+    assert reloaded == [True]
+    assert len(upstream.requests) == 2
+
+
+def test_non_pool_upstream_request_literal_golden() -> None:
+    """Фиксированная не-pool голова побайтно сохраняет унаследованный формат провода."""
+    req = parse_request_head(
+        b"POST /zen/v1/chat/completions HTTP/1.1\r\n"
+        b"Host: client.invalid\r\nAuthorization: Bearer SYNTHETIC-CLIENT\r\n"
+        b"User-Agent: synthetic\r\nAccept-Encoding: gzip\r\n"
+        b"Connection: keep-alive, x-remove\r\nX-Remove: gone\r\n"
+        b"X-Keep: first\r\nX-Keep: second\r\nContent-Length: 2\r\n\r\n"
+    )
+    upstream = UpstreamConfig("upstream.invalid", 8080, False, "/zen/v1")
+    assert build_upstream_request(req, "/chat/completions", "", upstream, 2) == (
+        b"POST /zen/v1/chat/completions HTTP/1.1\r\nHost: upstream.invalid:8080\r\n"
+        b"Authorization: Bearer SYNTHETIC-CLIENT\r\nX-Keep: first\r\nX-Keep: second\r\n"
+        b"User-Agent: OpenCode\r\nAccept-Encoding: identity\r\nConnection: close\r\nContent-Length: 2\r\n\r\n"
+    )
+
+
+def test_proxy_connection_tokens_preserve_legacy_hop_field() -> None:
+    """унаследовано, фичей не меняется"""
+    req = parse_request_head(
+        b"POST /zen/v1/chat/completions HTTP/1.1\r\nConnection: close\r\n"
+        b"Proxy-Connection: x-hop-remove\r\nX-Hop-Remove: kept\r\n\r\n"
+    )
+    assert connection_tokens(req.headers) == {"close"}
+    raw = build_upstream_request(req, "/chat/completions", "", UpstreamConfig("upstream.invalid", 80, False), 2)
+    assert b"X-Hop-Remove: kept" in raw.split(b"\r\n")

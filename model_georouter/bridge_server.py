@@ -753,16 +753,6 @@ class _Handler(socketserver.BaseRequestHandler):
         self._pool_session = ""
         pool_key_file = snapshot.adapters[route.adapter].key_file
         if pool_key_file:
-            if query:
-                srv.metrics.incr("pool_key_unavailable_invalid_request")
-                raise PoolKeyUnavailableError("invalid_request")
-            secret, failure = read_secret(pool_key_file)
-            if failure is not None:
-                srv.metrics.incr(f"pool_key_unavailable_{failure.reason}")
-                raise PoolKeyUnavailableError(failure.reason)
-            srv.metrics.incr("pool_key_ok")
-            self._pool_secret = secret.value
-            req.headers[:] = [(k, v) for k, v in req.headers if k.lower() not in POOL_CREDENTIAL_HEADERS]
             # `x-opencode-session`: клиентские заголовки не меняются, на логический запрос ровно один счётчик.
             adapter_cfg = snapshot.adapters[route.adapter]
             hop_tokens = {
@@ -780,6 +770,16 @@ class _Handler(socketserver.BaseRequestHandler):
                 srv.metrics.incr("pool_session_header_injected")
             else:
                 srv.metrics.incr("pool_session_header_disabled")
+            if query:
+                srv.metrics.incr("pool_key_unavailable_invalid_request")
+                raise PoolKeyUnavailableError("invalid_request")
+            secret, failure = read_secret(pool_key_file)
+            if failure is not None:
+                srv.metrics.incr(f"pool_key_unavailable_{failure.reason}")
+                raise PoolKeyUnavailableError(failure.reason)
+            srv.metrics.incr("pool_key_ok")
+            self._pool_secret = secret.value
+            req.headers[:] = [(k, v) for k, v in req.headers if k.lower() not in POOL_CREDENTIAL_HEADERS]
         up_cfg = snapshot.upstreams[route.upstream]
         if pool_key_file:
             # Секрет не участвует в cache-key: pool-маршрут полностью обходит metadata-cache.

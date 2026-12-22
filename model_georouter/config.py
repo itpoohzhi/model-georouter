@@ -134,7 +134,7 @@ class AdapterConfig:
     pool: str = ""
     key_file: str = ""
     session_header_enabled: bool = False
-    session_header_value: str = ""
+    session_header_value: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
