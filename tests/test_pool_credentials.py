@@ -1,0 +1,184 @@
+"""Тесты reader'а ключей пула: границы, fail-closed, формат, ротация, containment секрета."""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from model_georouter.pool_credentials import POOL_KEY_LIMIT, PoolKeyFailure, Secret, read_secret
+
+
+def write_key(path: Path, content: str, mode: int = 0o600) -> None:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(mode)
+
+
+@pytest.fixture
+def key_file(tmp_path: Path) -> Path:
+    path = tmp_path / "pool.key"
+    write_key(path, "POOL-KEY-ONE")
+    return path
+
+
+def ok(result: tuple[Secret, None] | tuple[None, PoolKeyFailure]) -> str:
+    secret, failure = result
+    assert failure is None and secret is not None
+    return secret.value
+
+
+def reason(result: tuple[Secret, None] | tuple[None, PoolKeyFailure]) -> str:
+    secret, failure = result
+    assert secret is None and failure is not None
+    return failure.reason
+
+
+def test_read_secret_happy_path(key_file: Path) -> None:
+    assert ok(read_secret(str(key_file))) == "POOL-KEY-ONE"
+
+
+def test_size_boundaries(tmp_path: Path) -> None:
+    """Лимит 8192 байт: файл ровно лимита принят, сверх лимита — `too_large`."""
+    for size, expected in ((0, "empty"), (1, None), (POOL_KEY_LIMIT - 1, None), (POOL_KEY_LIMIT, None)):
+        path = tmp_path / f"k{size}"
+        write_key(path, "x" * size)
+        result = read_secret(str(path))
+        assert (reason(result) == expected) if expected else ok(result), (size, result)
+    for size in (POOL_KEY_LIMIT + 1, POOL_KEY_LIMIT * 2):
+        path = tmp_path / f"k{size}"
+        write_key(path, "x" * size)
+        assert reason(read_secret(str(path))) == "too_large"
+
+
+def test_fail_closed_matrix(tmp_path: Path) -> None:
+    """Каждый отказ источника различим и терминален."""
+    assert reason(read_secret(str(tmp_path / "missing"))) == "open_failed"
+    wide = tmp_path / "wide"
+    write_key(wide, "abc", mode=0o644)
+    assert reason(read_secret(str(wide))) == "not_private"
+    directory = tmp_path / "dir"
+    directory.mkdir(mode=0o700)
+    assert reason(read_secret(str(directory))) == "not_regular"
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo, 0o600)
+    assert reason(read_secret(str(fifo))) == "not_regular"
+    target = tmp_path / "target"
+    write_key(target, "abc")
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    assert reason(read_secret(str(link))) == "open_failed"  # O_NOFOLLOW: symlink запрещён
+
+
+def test_strict_format(tmp_path: Path) -> None:
+    """Strict plain-token: внутренние whitespace/NUL/контрольные символы недопустимы."""
+    for name, content, expected in (
+        ("space", "abc def", "invalid_format"),
+        ("nul", "ab\x00c", "invalid_format"),
+        ("newline", "ab\ncd", "invalid_format"),
+        ("cr", "ab\rcd", "invalid_format"),
+        ("tab", "ab\tcd", "invalid_format"),
+        ("control", "ab\x01", "invalid_format"),
+        ("empty", "   \n ", "empty"),
+        ("valid", "POOL-KEY_123.z-9", None),
+        ("padded", "  POOL-KEY  \n", None),
+    ):
+        path = tmp_path / name
+        write_key(path, content)
+        result = read_secret(str(path))
+        assert (reason(result) == expected) if expected else ok(result), (name, result)
+
+
+def test_secret_never_in_repr_or_exception(key_file: Path) -> None:
+    """Значение ключа не появляется в repr/str секрета и исключения отказа."""
+    secret, _ = read_secret(str(key_file))
+    assert "POOL-KEY-ONE" not in repr(secret) and "POOL-KEY-ONE" not in str(secret)
+    _, failure = read_secret(str(key_file.parent / "missing"))
+    assert "POOL-KEY-ONE" not in str(failure) and failure.reason == "open_failed"
+    with pytest.raises(ValueError, match="unknown pool key failure reason"):
+        raise PoolKeyFailure("leaked-secret-value")
+
+
+def test_exactly_one_read_per_call(key_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """На один вызов — ровно один `os.read` (fresh read, без повторных чтений)."""
+    calls = {"n": 0}
+    real_read = os.read
+
+    def counting_read(fd: int, n: int) -> bytes:
+        calls["n"] += 1
+        return real_read(fd, n)
+
+    monkeypatch.setattr(os, "read", counting_read)
+    assert ok(read_secret(str(key_file))) == "POOL-KEY-ONE"
+    assert calls["n"] == 1
+
+
+def test_atomic_rotation_no_partial_reads(tmp_path: Path) -> None:
+    """Ротация через os.replace: конкурентные читатели видят только полные ключи A/B."""
+    rot = tmp_path / "rot"
+    tmp_a, tmp_b = tmp_path / "rot.a", tmp_path / "rot.b"
+    write_key(tmp_a, "KEY-A")
+    write_key(tmp_b, "KEY-B")
+    os.replace(tmp_a, rot)
+    stop = threading.Event()
+    errors: list[str] = []
+    seen: set[str] = set()
+    lock = threading.Lock()
+
+    def reader() -> None:
+        while not stop.is_set():
+            secret, failure = read_secret(str(rot))
+            if failure is not None:
+                errors.append(failure.reason)
+            else:
+                with lock:
+                    seen.add(secret.value)
+
+    threads = [threading.Thread(target=reader) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for i in range(200):
+        src = tmp_b if i % 2 == 0 else tmp_path / "rot.c"
+        write_key(src, "KEY-B" if i % 2 == 0 else "KEY-A")
+        os.replace(src, rot)
+    stop.set()
+    for thread in threads:
+        thread.join()
+    assert not errors, errors[:5]
+    assert seen <= {"KEY-A", "KEY-B"} and seen
+
+
+def test_read_latency_benchmark(tmp_path: Path) -> None:
+    """Средний overhead fresh-чтения на dummy-файле укладывается в 1 мс."""
+    path = tmp_path / "bench"
+    write_key(path, "B" * 64)
+    assert ok(read_secret(str(path))) == "B" * 64
+    n = 500
+    started = time.perf_counter_ns()
+    for _ in range(n):
+        read_secret(str(path))
+    mean_ms = (time.perf_counter_ns() - started) / n / 1e6
+    assert mean_ms < 1.0, mean_ms
+
+
+def test_concurrent_burst_808(tmp_path: Path) -> None:
+    """808 конкурентных чтений без блокировок: 0 отказов."""
+    path = tmp_path / "burst"
+    write_key(path, "KEY-" + "x" * 40)
+    results: list[str] = []
+    lock = threading.Lock()
+
+    def one() -> None:
+        secret, failure = read_secret(str(path))
+        with lock:
+            results.append(secret.value if failure is None else failure.reason)
+
+    threads = [threading.Thread(target=one) for _ in range(808)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert all(value.startswith("KEY-") for value in results), sorted(set(results))[:5]
+    assert len(results) == 808
