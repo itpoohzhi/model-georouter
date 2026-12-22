@@ -53,6 +53,7 @@ from .http_wire import (
     connection_tokens,
     framing_for_request,
     framing_for_response,
+    header_values,
     parse_request_head,
     parse_response_head,
     read_head_block,
@@ -490,12 +491,19 @@ def _ensure_anthropic_beta(req: RequestHead, beta: str) -> None:
 
 
 def build_upstream_request(
-    req: RequestHead, path: str, query: str, upstream: UpstreamConfig, body_length: int, pool_secret: str = ""
+    req: RequestHead,
+    path: str,
+    query: str,
+    upstream: UpstreamConfig,
+    body_length: int,
+    pool_secret: str = "",
+    pool_session: str = "",
 ) -> bytes:
     """Запрос к upstream: hop-by-hop убраны, `Accept-Encoding: identity`, `Connection: close`.
 
     Для pool-маршрута входящие credential-заголовки уже удалены preflight'ом;
     `pool_secret` добавляет ровно один `Authorization` на финальной границе.
+    Непустой `pool_session` добавляет ровно один `x-opencode-session` после клиентских заголовков.
     """
     default_port = 443 if upstream.use_tls else 80
     host_header = upstream.host if upstream.port == default_port else f"{upstream.host}:{upstream.port}"
@@ -508,6 +516,8 @@ def build_upstream_request(
         skip = skip | {"authorization"}
     lines = [f"{req.method} {target} HTTP/1.1", f"Host: {host_header}"]
     lines.extend(f"{key}: {value}" for key, value in req.headers if key.lower() not in skip)
+    if pool_session:
+        lines.append(f"x-opencode-session: {pool_session}")
     if pool_secret:
         lines.append(f"Authorization: Bearer {pool_secret}")
     if _opencode_route:
@@ -546,6 +556,7 @@ class _Handler(socketserver.BaseRequestHandler):
         self._ttft: float | None = None
         self.model: str | None = None
         self._attempt_ok: bool = False
+        self._pool_session: str = ""
         super().__init__(request, client_address, server)
 
     @property
@@ -739,8 +750,26 @@ class _Handler(socketserver.BaseRequestHandler):
             raise NotFoundError(f"no adapter serves path {path}")
         # Pool-маршрут: свежий ключ из файла на каждый запрос, fail-closed до cache/тела/upstream.
         self._pool_secret = ""
+        self._pool_session = ""
         pool_key_file = snapshot.adapters[route.adapter].key_file
         if pool_key_file:
+            # `x-opencode-session`: клиентские заголовки не меняются, на логический запрос ровно один счётчик.
+            adapter_cfg = snapshot.adapters[route.adapter]
+            hop_tokens = {
+                token.strip().lower()
+                for name in ("connection", "proxy-connection")
+                for value in header_values(req.headers, name)
+                for token in value.split(",")
+            }
+            if "x-opencode-session" in hop_tokens:
+                srv.metrics.incr("pool_session_header_hop_by_hop")
+            elif header_values(req.headers, "x-opencode-session"):
+                srv.metrics.incr("pool_session_header_client_passed")
+            elif adapter_cfg.session_header_enabled and adapter_cfg.session_header_value:
+                self._pool_session = adapter_cfg.session_header_value
+                srv.metrics.incr("pool_session_header_injected")
+            else:
+                srv.metrics.incr("pool_session_header_disabled")
             if query:
                 srv.metrics.incr("pool_key_unavailable_invalid_request")
                 raise PoolKeyUnavailableError("invalid_request")
@@ -1049,7 +1078,15 @@ class _Handler(socketserver.BaseRequestHandler):
         try:
             up.settimeout(dl.clamp(timeout) if dl is not None else timeout)
             up.sendall(
-                build_upstream_request(req, route.path, query, upstream, len(body), getattr(self, "_pool_secret", ""))
+                build_upstream_request(
+                    req,
+                    route.path,
+                    query,
+                    upstream,
+                    len(body),
+                    getattr(self, "_pool_secret", ""),
+                    getattr(self, "_pool_session", ""),
+                )
             )
             if len(body):
                 if dl is not None:

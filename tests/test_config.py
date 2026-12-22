@@ -12,6 +12,134 @@ from model_georouter.errors import ConfigError
 
 MINIMAL = {"server": {"listen": "127.0.0.1", "port": 10830}, "pools": {}, "rules": []}
 
+SESSION_SENTINEL = "SyntheticSessionSentinel"
+SESSION_KEY_FILE = "/synthetic/session-matrix.key"
+SESSION_ADAPTER = {"prefixes": ["/pool-go/v1"], "upstream": "opencode-ai"}
+SESSION_VALID_CASES = [
+    pytest.param({}, False, "", id="both-absent"),
+    pytest.param({"session_header_enabled": False}, False, "", id="value-absent"),
+    pytest.param({"session_header_value": ""}, False, "", id="flag-absent-empty"),
+    pytest.param({"session_header_value": SESSION_SENTINEL}, False, SESSION_SENTINEL, id="flag-absent-value"),
+    pytest.param({"session_header_enabled": False, "session_header_value": ""}, False, "", id="disabled-empty"),
+    *[
+        pytest.param(
+            {"session_header_enabled": enabled, "session_header_value": value},
+            enabled,
+            value,
+            id=f"{enabled}-{label}",
+        )
+        for enabled in (False, True)
+        for label, value in (("stored", SESSION_SENTINEL), ("one", "A"), ("64", "A" * 64), ("symbols", "a._:-"))
+    ],
+    pytest.param(
+        {"session_header_enabeld": True, "session_header_value": SESSION_SENTINEL},
+        False,
+        SESSION_SENTINEL,
+        id="flag-typo",
+    ),
+]
+SESSION_INVALID_CASES = [
+    *[
+        pytest.param(
+            {"session_header_enabled": value, "session_header_value": SESSION_SENTINEL},
+            "session_header_enabled",
+            SESSION_SENTINEL,
+            id=f"flag-type-{label}",
+        )
+        for label, value in (("integer", 1), ("string", "true"), ("null", None), ("list", [SESSION_SENTINEL]))
+    ],
+    *[
+        pytest.param(
+            {"session_header_value": value},
+            "session_header_value",
+            sentinel,
+            id=f"value-type-{label}",
+        )
+        for label, value, sentinel in (
+            ("number", 987654321, "987654321"),
+            ("null", None, "null"),
+            ("list", [SESSION_SENTINEL], SESSION_SENTINEL),
+        )
+    ],
+    *[
+        pytest.param(
+            {"session_header_enabled": enabled, "session_header_value": value},
+            "session_header_value",
+            value,
+            id=f"{enabled}-invalid-{label}",
+        )
+        for enabled in (False, True)
+        for label, value in (
+            ("newline", SESSION_SENTINEL + "\n"),
+            ("crlf", SESSION_SENTINEL + "\r\n"),
+            ("leading-space", " " + SESSION_SENTINEL),
+            ("trailing-space", SESSION_SENTINEL + " "),
+            ("unicode-space", SESSION_SENTINEL + "\u00a0"),
+            ("65", "S" * 65),
+            ("dot", "."),
+            ("hyphen", "-"),
+        )
+    ],
+    pytest.param({"session_header_enabled": True}, "session_header_value", SESSION_SENTINEL, id="missing-value"),
+    pytest.param(
+        {"session_header_enabled": True, "session_header_value": ""},
+        "session_header_value",
+        SESSION_SENTINEL,
+        id="empty-value",
+    ),
+    pytest.param(
+        {"session_header_enabled": True, "session_header_vaule": SESSION_SENTINEL},
+        "session_header_value",
+        SESSION_SENTINEL,
+        id="value-typo",
+    ),
+]
+SESSION_FOREIGN_CASES = [
+    pytest.param(fields, id=label)
+    for label, fields in (
+        ("flag-default", {"session_header_enabled": False}),
+        ("value-default", {"session_header_value": ""}),
+        ("both-default", {"session_header_enabled": False, "session_header_value": ""}),
+        ("flag-enabled", {"session_header_enabled": True}),
+        ("value-set", {"session_header_value": SESSION_SENTINEL}),
+        ("both-set", {"session_header_enabled": True, "session_header_value": SESSION_SENTINEL}),
+    )
+]
+
+
+@pytest.mark.parametrize("fields, enabled, value", SESSION_VALID_CASES)
+def test_session_header_config_valid(fields, enabled, value):
+    adapter = parse_config(
+        minimal(adapters={"opencode-pool": {**SESSION_ADAPTER, "key_file": SESSION_KEY_FILE, **fields}})
+    ).adapters["opencode-pool"]
+    assert isinstance(adapter, AdapterConfig)
+    assert adapter.session_header_enabled is enabled
+    assert adapter.session_header_value == value
+
+
+@pytest.mark.parametrize("fields, fragment, sentinel", SESSION_INVALID_CASES)
+def test_session_header_config_invalid(fields, fragment, sentinel):
+    with pytest.raises(ConfigError, match=fragment) as exc_info:
+        parse_config(minimal(adapters={"opencode-pool": {**SESSION_ADAPTER, "key_file": SESSION_KEY_FILE, **fields}}))
+    assert sentinel not in str(exc_info.value).partition(": ")[2]
+    if SESSION_SENTINEL in str(fields):
+        assert SESSION_SENTINEL not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("fields", SESSION_FOREIGN_CASES)
+def test_session_header_config_foreign_adapter(fields):
+    with pytest.raises(ConfigError, match="session_header") as exc_info:
+        parse_config(minimal(adapters={"opencode": fields}))
+    assert SESSION_SENTINEL not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("key_fields", [{}, {"key_file": ""}], ids=["absent", "empty"])
+def test_session_header_config_requires_key_file(key_fields):
+    fields = {"session_header_enabled": True, "session_header_value": SESSION_SENTINEL, **key_fields}
+    with pytest.raises(ConfigError, match="key_file") as exc_info:
+        parse_config(minimal(adapters={"opencode-pool": {**SESSION_ADAPTER, **fields}}))
+    assert SESSION_SENTINEL not in str(exc_info.value)
+
 
 def minimal(**overrides) -> dict:
     data = json.loads(json.dumps(MINIMAL))

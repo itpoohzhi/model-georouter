@@ -10,7 +10,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from .config import FORBIDDEN_ROUTE_DE_PORTS, LOOPBACK, BridgeConfig, PoolConfig, parse_config
+from .config import (
+    FORBIDDEN_ROUTE_DE_PORTS,
+    LOOPBACK,
+    BridgeConfig,
+    PoolConfig,
+    parse_config,
+    validate_session_header_fields,
+)
 from .errors import ConfigError
 from .proxy_pool import parse_proxy_url
 from .retry_budget import F08_V2_POLICY, F08_V2_RISK_ACK, validate_f08_v2
@@ -90,6 +97,14 @@ def validate_pool_go_adapter(bridge: BridgeConfig) -> None:
     for name, adapter in bridge.adapters.items():
         if name != "opencode-pool" and adapter.key_file:
             raise ConfigError("adapters.key_file: allowed only for adapter 'opencode-pool'")
+        # Снимок мог быть собран в обход парсера: те же правила, что и при разборе.
+        _ = validate_session_header_fields(
+            name,
+            adapter.session_header_enabled,
+            adapter.session_header_value,
+            adapter.key_file,
+            f"adapters[{name!r}]",
+        )
     if pool is None:
         return
     if pool.prefixes != ("/pool-go/v1",):
