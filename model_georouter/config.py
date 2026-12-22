@@ -432,6 +432,8 @@ def _parse_adapters(
             if _string(section, "upstream", default_upstream, path) != "opencode-ai":
                 raise ConfigError(f"{path}.upstream: adapter 'opencode-pool' requires upstream 'opencode-ai'")
         _validate_pool_key_file(name, key_file, path)
+        # `~` раскрывается один раз при парсинге: в рантайме путь уже абсолютный.
+        key_file = str(Path(key_file).expanduser()) if key_file else ""
         adapters[name] = AdapterConfig(
             prefixes, _string(section, "upstream", default_upstream, path), pool=pool, key_file=key_file
         )

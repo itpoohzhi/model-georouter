@@ -73,7 +73,7 @@ def test_fail_closed_matrix(tmp_path: Path) -> None:
 
 
 def test_strict_format(tmp_path: Path) -> None:
-    """Strict plain-token: внутренние whitespace/NUL/контрольные символы недопустимы."""
+    """Strict plain-token: только печатный ASCII без пробела; NBSP и unicode-пробелы недопустимы."""
     for name, content, expected in (
         ("space", "abc def", "invalid_format"),
         ("nul", "ab\x00c", "invalid_format"),
@@ -81,6 +81,9 @@ def test_strict_format(tmp_path: Path) -> None:
         ("cr", "ab\rcd", "invalid_format"),
         ("tab", "ab\tcd", "invalid_format"),
         ("control", "ab\x01", "invalid_format"),
+        ("nbsp", "ab\xa0cd", "invalid_format"),
+        ("unicode_ws", "ab\u2028cd", "invalid_format"),
+        ("non_ascii", "ab\xff", "invalid_format"),
         ("empty", "   \n ", "empty"),
         ("valid", "POOL-KEY_123.z-9", None),
         ("padded", "  POOL-KEY  \n", None),
@@ -89,6 +92,11 @@ def test_strict_format(tmp_path: Path) -> None:
         write_key(path, content)
         result = read_secret(str(path))
         assert (reason(result) == expected) if expected else ok(result), (name, result)
+
+
+def test_open_failure_on_nul_path(tmp_path: Path) -> None:
+    """Путь с NUL (ValueError из os.open) — отказ источника, а не внутренняя ошибка."""
+    assert reason(read_secret(str(tmp_path / "bad\x00path"))) == "open_failed"
 
 
 def test_secret_never_in_repr_or_exception(key_file: Path) -> None:

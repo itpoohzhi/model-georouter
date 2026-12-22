@@ -16,7 +16,8 @@ POOL_KEY_LIMIT = 8192
 _REASONS = frozenset(
     {"open_failed", "not_regular", "not_private", "wrong_owner", "empty", "too_large", "read_failed", "invalid_format"}
 )
-_INVALID_CHARS = re.compile(r"[\x00-\x20\x7f]")
+# Strict plain-token: только печатный ASCII без пробела (NBSP/U+2028 и прочие не-ASCII отбрасываются).
+_VALID_TOKEN = re.compile(r"[\x21-\x7e]+\Z")
 
 
 class Secret:
@@ -59,7 +60,8 @@ def read_secret(path: str) -> tuple[Secret, None] | tuple[None, PoolKeyFailure]:
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
-    except OSError:
+    except (OSError, ValueError):
+        # ValueError: внедопустимый путь (в т.ч. NUL) — отказ источника, а не внутренняя ошибка.
         return None, PoolKeyFailure("open_failed")
     try:
         try:
@@ -85,8 +87,10 @@ def read_secret(path: str) -> tuple[Secret, None] | tuple[None, PoolKeyFailure]:
         except UnicodeDecodeError:
             return None, PoolKeyFailure("invalid_format")
         token = text.strip()
-        if not token or _INVALID_CHARS.search(token):
-            return None, PoolKeyFailure("empty" if not token else "invalid_format")
+        if not token:
+            return None, PoolKeyFailure("empty")
+        if not _VALID_TOKEN.fullmatch(token):
+            return None, PoolKeyFailure("invalid_format")
         return Secret(token), None
     finally:
         os.close(fd)

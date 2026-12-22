@@ -243,9 +243,42 @@ def test_legacy_routes_unchanged_with_pool_enabled(resources: list, pool_key: Pa
     bridge = make_bridge(resources, pool_config(upstream.port, pool_key))
     for path in ("/go/v1/chat/completions", "/v1/chat/completions", "/zen/v1/x"):
         response = http_request(bridge.port, "POST", path, b"{}", {"Authorization": "Bearer CLIENT-KEY"})
-        assert response.status in (200, 404), (path, response.status)
-        if response.status == 200:
-            assert upstream.requests[-1].headers.get("authorization") == "Bearer CLIENT-KEY"
+        assert response.status == 200, (path, response.status, response.raw)
+        assert upstream.requests[-1].headers.get("authorization") == "Bearer CLIENT-KEY"
+
+
+def test_pool_route_reads_key_once_per_request(
+    resources: list, pool_key: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retry/replay внутри одного запроса не перечитывают файл: один read_secret на HTTP-запрос."""
+    from model_georouter import bridge_server
+
+    upstream = make_upstream(resources)
+    bridge = make_bridge(resources, pool_config(upstream.port, pool_key))
+    calls = {"n": 0}
+    real_read = bridge_server.read_secret
+
+    def counting_read(path: str):
+        calls["n"] += 1
+        return real_read(path)
+
+    monkeypatch.setattr(bridge_server, "read_secret", counting_read)
+    response = http_request(bridge.port, "POST", f"{POOL_PREFIX}/chat/completions", b"{}", dict(STALE_HEADERS))
+    assert response.status == 200
+    assert calls["n"] == 1
+
+
+def test_pool_route_expands_home_in_key_file(resources: list, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`~` в key_file раскрывается один раз при парсинге: рантайм получает абсолютный путь."""
+    (tmp_path / "opencode").mkdir()
+    key = tmp_path / "opencode" / "pool.key"
+    write_key(key, "HOME-POOL-KEY")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    upstream = make_upstream(resources)
+    bridge = make_bridge(resources, pool_config(upstream.port, "~/opencode/pool.key"))
+    response = http_request(bridge.port, "POST", f"{POOL_PREFIX}/chat/completions", b"{}", dict(STALE_HEADERS))
+    assert response.status == 200, response.raw
+    assert upstream.requests[0].headers.get("authorization") == "Bearer HOME-POOL-KEY"
 
 
 # ─────────────────────────── R8: конкурентность при ротации ───────────────────────────
