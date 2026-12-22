@@ -9,7 +9,18 @@ from pathlib import Path
 
 import pytest
 
-from model_georouter.pool_credentials import POOL_KEY_LIMIT, PoolKeyFailure, Secret, read_secret
+try:  # на базовом дереве модуля нет: файл собирается, каждый тест падает поведенчески (red)
+    from model_georouter.pool_credentials import POOL_KEY_LIMIT, PoolKeyFailure, Secret, read_secret
+
+    _MODULE_MISSING = False
+except ModuleNotFoundError:  # pragma: no cover — только на дереве до реализации
+    _MODULE_MISSING = True
+
+
+@pytest.fixture(autouse=True)
+def _require_pool_credentials_module() -> None:
+    if _MODULE_MISSING:
+        pytest.fail("model_georouter.pool_credentials is missing (behavioral red on base tree)")
 
 
 def write_key(path: Path, content: str, mode: int = 0o600) -> None:
@@ -73,7 +84,11 @@ def test_fail_closed_matrix(tmp_path: Path) -> None:
 
 
 def test_strict_format(tmp_path: Path) -> None:
-    """Strict plain-token: только печатный ASCII без пробела; NBSP и unicode-пробелы недопустимы."""
+    """Strict plain-token: только печатный ASCII без пробела; NBSP и unicode-пробелы недопустимы.
+
+    Unicode-пробелы на границах (NBSP/U+2028 до/после токена) — invalid_format, а не
+    молчаливо обрезанная граница: обрезается только ASCII-whitespace.
+    """
     for name, content, expected in (
         ("space", "abc def", "invalid_format"),
         ("nul", "ab\x00c", "invalid_format"),
@@ -83,6 +98,11 @@ def test_strict_format(tmp_path: Path) -> None:
         ("control", "ab\x01", "invalid_format"),
         ("nbsp", "ab\xa0cd", "invalid_format"),
         ("unicode_ws", "ab\u2028cd", "invalid_format"),
+        ("nbsp_prefix", "\xa0POOL-KEY", "invalid_format"),
+        ("nbsp_suffix", "POOL-KEY\xa0", "invalid_format"),
+        ("ws2028_prefix", "\u2028POOL-KEY", "invalid_format"),
+        ("ws2028_suffix", "POOL-KEY\u2028", "invalid_format"),
+        ("nbsp_only", "\xa0\xa0", "invalid_format"),
         ("non_ascii", "ab\xff", "invalid_format"),
         ("empty", "   \n ", "empty"),
         ("valid", "POOL-KEY_123.z-9", None),
@@ -97,6 +117,33 @@ def test_strict_format(tmp_path: Path) -> None:
 def test_open_failure_on_nul_path(tmp_path: Path) -> None:
     """Путь с NUL (ValueError из os.open) — отказ источника, а не внутренняя ошибка."""
     assert reason(read_secret(str(tmp_path / "bad\x00path"))) == "open_failed"
+
+
+def test_close_failure_is_terminal(key_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """OSError из os.close отменяет даже подготовленный результат: fail-closed, reason close_failed."""
+    real_open, real_close = os.open, os.close
+    opened: set[int] = set()
+
+    def tracking_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        fd = real_open(path, flags, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+        opened.add(fd)
+        return fd
+
+    def failing_close(fd: int) -> None:
+        if fd in opened:
+            raise OSError("close failed (simulated)")
+        real_close(fd)
+
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "close", failing_close)
+    try:
+        assert reason(read_secret(str(key_file))) == "close_failed"
+    finally:
+        for fd in opened:
+            try:
+                real_close(fd)
+            except OSError:
+                pass
 
 
 def test_secret_never_in_repr_or_exception(key_file: Path) -> None:

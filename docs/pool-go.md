@@ -13,8 +13,8 @@ no gateway restart, no client restart.
 ## Configuration (opt-in, off by default)
 
 The adapter is not part of the built-in defaults: without it `/pool-go/v1/*` resolves to a
-local 404. Enable it by declaring `opencode-pool` in `adapters` (see `config.example.json`
-for a commented-out block):
+local 404. Enable it by declaring `opencode-pool` in `adapters` (JSON has no comments, so the
+block below is the canonical copy — `config.example.json` stays untouched):
 
 ```json
 {

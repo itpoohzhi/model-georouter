@@ -385,6 +385,14 @@ def _parse_upstreams(raw: object) -> dict[str, UpstreamConfig]:
     return upstreams
 
 
+def _expand_pool_key_file(key_file: str, path: str) -> str:
+    """`~`-экспансия один раз при парсинге; нераскрываемый `~user`/HOME — ConfigError, не RuntimeError."""
+    try:
+        return str(Path(key_file).expanduser())
+    except RuntimeError:
+        raise ConfigError(f"{path}.key_file: '~' expansion failed (unknown user or HOME undefined)") from None
+
+
 def _validate_pool_key_file(name: str, key_file: str, path: str) -> None:
     """Инварианты `key_file`: только `opencode-pool`, абсолютный путь после `~`-экспансии, не `/dev/*`."""
     if name == "opencode-pool":
@@ -393,7 +401,7 @@ def _validate_pool_key_file(name: str, key_file: str, path: str) -> None:
     elif key_file:
         raise ConfigError(f"{path}.key_file: allowed only for adapter 'opencode-pool'")
     if key_file:
-        expanded = Path(key_file).expanduser()
+        expanded = Path(_expand_pool_key_file(key_file, path))
         if not expanded.is_absolute() or expanded == Path(expanded.root):
             raise ConfigError(f"{path}.key_file: must be an absolute path after '~' expansion")
         if str(expanded).startswith("/dev/"):
@@ -433,7 +441,7 @@ def _parse_adapters(
                 raise ConfigError(f"{path}.upstream: adapter 'opencode-pool' requires upstream 'opencode-ai'")
         _validate_pool_key_file(name, key_file, path)
         # `~` раскрывается один раз при парсинге: в рантайме путь уже абсолютный.
-        key_file = str(Path(key_file).expanduser()) if key_file else ""
+        key_file = _expand_pool_key_file(key_file, path) if key_file else ""
         adapters[name] = AdapterConfig(
             prefixes, _string(section, "upstream", default_upstream, path), pool=pool, key_file=key_file
         )

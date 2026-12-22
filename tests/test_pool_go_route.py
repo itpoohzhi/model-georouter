@@ -12,20 +12,32 @@ from typing import Any
 import pytest
 
 from model_georouter.adapters import AdapterRegistry
-from model_georouter.adapters.opencode import EXACT_PATHS, PREFIX_PATHS, OpenCodeAdapter, OpenCodePoolAdapter
+from model_georouter.adapters.opencode import EXACT_PATHS, PREFIX_PATHS, OpenCodeAdapter
 from model_georouter.config import ConfigError, parse_config
 from tests.helpers import BridgeHarness, HttpUpstream, http_request, make_config, respond
 
 POOL_PREFIX = "/pool-go/v1"
 STALE_HEADERS = {
     "Authorization": "Bearer STALE-CLIENT-KEY",
+    "Proxy-Authorization": "Bearer STALE-PROXY",
     "X-Api-Key": "STALE-X-API",
     "Anthropic-Api-Key": "STALE-ANTHROPIC",
     "Api-Key": "STALE-API",
+    "X-Goog-Api-Key": "STALE-GOOG",
     "X-Auth-Token": "STALE-AUTH-TOKEN",
     "X-Access-Token": "STALE-ACCESS",
     "Cookie": "session=stale",
 }
+_REMOVED_CREDENTIAL_HEADERS = (
+    "x-api-key",
+    "anthropic-api-key",
+    "api-key",
+    "x-goog-api-key",
+    "x-auth-token",
+    "x-access-token",
+    "cookie",
+    "proxy-authorization",
+)
 
 
 def write_key(path: Path, value: str, mode: int = 0o600) -> None:
@@ -74,7 +86,7 @@ def test_pool_route_ignores_incoming_credentials(resources: list, pool_key: Path
     assert len(upstream.requests) == 1
     seen = upstream.requests[0]
     assert seen.headers.get("authorization") == "Bearer POOL-KEY-A"
-    for header in ("x-api-key", "anthropic-api-key", "api-key", "x-auth-token", "x-access-token", "cookie"):
+    for header in _REMOVED_CREDENTIAL_HEADERS:
         assert header not in seen.headers, (header, seen.headers)
     assert "STALE" not in json.dumps({k: v for k, v in seen.headers.items()})
 
@@ -140,6 +152,8 @@ def test_pool_route_rejects_nonempty_query(resources: list, pool_key: Path) -> N
 
 def test_pool_path_equivalence_table() -> None:
     """`/pool-go/v1/X` даёт тот же upstream-путь, что `/go/v1/X`, по всем путям таблиц."""
+    from model_georouter.adapters.opencode import OpenCodePoolAdapter
+
     pool = OpenCodePoolAdapter((POOL_PREFIX,), "opencode-ai")
     base = OpenCodeAdapter(("/v1", "/go/v1"), "opencode-ai")
     cases = [p for p in EXACT_PATHS if p.startswith("/go/v1")]
@@ -148,6 +162,35 @@ def test_pool_path_equivalence_table() -> None:
     for path in cases:
         pool_path = "/pool-go" + path[len("/go") :]
         assert pool.normalize(pool_path) == base.normalize(path), (pool_path, path)
+
+
+def test_pool_route_upstream_request_equivalent_to_go(resources: list, pool_key: Path) -> None:
+    """Upstream-запрос `/pool-go/v1/X` эквивалентен `/go/v1/X`: путь, User-Agent, тело.
+
+    Отличается только Authorization (ключ пула); ровно один Authorization в wire-запросе.
+    """
+    upstream = make_upstream(resources)
+    bridge = make_bridge(resources, pool_config(upstream.port, pool_key))
+    legacy = http_request(
+        bridge.port, "POST", "/go/v1/chat/completions", b'{"model": "x"}', {"Authorization": "Bearer CLIENT-KEY"}
+    )
+    pooled = http_request(
+        bridge.port, "POST", f"{POOL_PREFIX}/chat/completions", b'{"model": "x"}', dict(STALE_HEADERS)
+    )
+    assert legacy.status == 200 and pooled.status == 200, (legacy.raw, pooled.raw)
+    legacy_req, pool_req = upstream.requests[0], upstream.requests[1]
+    assert legacy_req.path == pool_req.path and legacy_req.path.endswith("/chat/completions")
+    # Заголовки идентичны, кроме Authorization (ключ пула вместо клиентского).
+    same_keys = set(legacy_req.headers) == set(pool_req.headers)
+    assert same_keys, (legacy_req.headers, pool_req.headers)
+    for key in pool_req.headers:
+        if key != "authorization":
+            assert pool_req.headers[key] == legacy_req.headers[key], key
+    assert pool_req.body == legacy_req.body
+    assert pool_req.headers.get("authorization") == "Bearer POOL-KEY-A"
+    raw = pool_req.raw_head.lower()
+    assert raw.count(b"authorization:") == 1, pool_req.raw_head
+    assert raw.count(b"proxy-authorization:") == 0, pool_req.raw_head
 
 
 def test_pool_route_resolves_to_opencode_upstream(pool_key: Path) -> None:
@@ -250,11 +293,40 @@ def test_legacy_routes_unchanged_with_pool_enabled(resources: list, pool_key: Pa
 def test_pool_route_reads_key_once_per_request(
     resources: list, pool_key: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Retry/replay внутри одного запроса не перечитывают файл: один read_secret на HTTP-запрос."""
+    """Повторные попытки соединения внутри одного запроса не перечитывают файл: один read_secret.
+
+    Реальный retry pool-маршрута — pre-send connect-ретраи внутри пула (первый прокси
+    отклоняет CONNECT 503, второй принимает). Replay/failover на `/pool-go/v1` политикой
+    запрещён (`endpoint_not_stateless`) — тот же паритет, что у `/go/v1`; поэтому единственный
+    достижимый multi-attempt путь покрыт здесь, а ключ читается ровно один раз в preflight.
+    """
     from model_georouter import bridge_server
+    from tests.helpers import FakeConnectProxy
 
     upstream = make_upstream(resources)
-    bridge = make_bridge(resources, pool_config(upstream.port, pool_key))
+    bad_proxy = FakeConnectProxy(status=503)
+    resources.append(bad_proxy)
+    good_proxy = FakeConnectProxy(target=("127.0.0.1", upstream.port))
+    resources.append(good_proxy)
+    config = make_config(
+        upstream.port,
+        pools={
+            "pool-go": {
+                "type": "http_connect",
+                "proxies": [f"http://127.0.0.1:{bad_proxy.port}", f"http://127.0.0.1:{good_proxy.port}"],
+            }
+        },
+        server={"connect_timeout": 2.0, "pre_send_retries": 2, "total_egress_deadline": 10.0},
+    )
+    config["adapters"] = {
+        "opencode-pool": {
+            "prefixes": [POOL_PREFIX],
+            "upstream": "opencode-ai",
+            "pool": "pool-go",
+            "key_file": str(pool_key),
+        }
+    }
+    bridge = make_bridge(resources, config)
     calls = {"n": 0}
     real_read = bridge_server.read_secret
 
@@ -264,8 +336,11 @@ def test_pool_route_reads_key_once_per_request(
 
     monkeypatch.setattr(bridge_server, "read_secret", counting_read)
     response = http_request(bridge.port, "POST", f"{POOL_PREFIX}/chat/completions", b"{}", dict(STALE_HEADERS))
-    assert response.status == 200
-    assert calls["n"] == 1
+    assert response.status == 200, response.raw
+    assert len(bad_proxy.connects) == 1, "connect-retry не был спровоцирован"
+    assert len(good_proxy.connects) == 1
+    assert calls["n"] == 1, "read_secret вызван более одного раза"
+    assert upstream.requests[0].headers.get("authorization") == "Bearer POOL-KEY-A"
 
 
 def test_pool_route_expands_home_in_key_file(resources: list, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
