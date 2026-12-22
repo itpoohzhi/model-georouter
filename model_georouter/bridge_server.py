@@ -36,6 +36,7 @@ from .errors import (
     EgressTimeoutError,
     FramingError,
     NotFoundError,
+    PoolKeyUnavailableError,
     SlotsExhaustedError,
     UpstreamProtocolError,
     UpstreamTimeoutError,
@@ -68,6 +69,7 @@ from .model_router import (
     sanitize_google_v1beta_body,
     sanitize_openai_empty_messages,
 )
+from .pool_credentials import read_secret
 from .prerelay_policy import PreRelayClientResetError
 from .prerelay_watch import read_upstream_head_watched
 from .proxy_health_fsm import ProxyHealthPolicy
@@ -99,6 +101,19 @@ OVERLOADED_503 = (
     b"Connection: close\r\nContent-Length: 20\r\n\r\nService Unavailable\n"
 )
 SKIPPED_REQUEST_HEADERS = frozenset({"host", "accept-encoding", "content-length", "expect"})
+POOL_CREDENTIAL_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "anthropic-api-key",
+        "api-key",
+        "x-goog-api-key",
+        "x-auth-token",
+        "x-access-token",
+        "cookie",
+    }
+)
 _REPLAY_FLAGS = {"header_timeout": "timed_out", "protocol_error": "protocol_error"}
 _REQ_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 LICENSE_403_RETRIES = 2
@@ -475,9 +490,13 @@ def _ensure_anthropic_beta(req: RequestHead, beta: str) -> None:
 
 
 def build_upstream_request(
-    req: RequestHead, path: str, query: str, upstream: UpstreamConfig, body_length: int
+    req: RequestHead, path: str, query: str, upstream: UpstreamConfig, body_length: int, pool_secret: str = ""
 ) -> bytes:
-    """Запрос к upstream: hop-by-hop убраны, `Accept-Encoding: identity`, `Connection: close`."""
+    """Запрос к upstream: hop-by-hop убраны, `Accept-Encoding: identity`, `Connection: close`.
+
+    Для pool-маршрута входящие credential-заголовки уже удалены preflight'ом;
+    `pool_secret` добавляет ровно один `Authorization` на финальной границе.
+    """
     default_port = 443 if upstream.use_tls else 80
     host_header = upstream.host if upstream.port == default_port else f"{upstream.host}:{upstream.port}"
     target = upstream.base_path + path + (f"?{query}" if query else "")
@@ -485,8 +504,12 @@ def build_upstream_request(
     skip = SKIPPED_REQUEST_HEADERS | HOP_BY_HOP | connection_tokens(req.headers)
     if _opencode_route:
         skip = skip | {"user-agent"}
+    if pool_secret:
+        skip = skip | {"authorization"}
     lines = [f"{req.method} {target} HTTP/1.1", f"Host: {host_header}"]
     lines.extend(f"{key}: {value}" for key, value in req.headers if key.lower() not in skip)
+    if pool_secret:
+        lines.append(f"Authorization: Bearer {pool_secret}")
     if _opencode_route:
         lines.append("User-Agent: OpenCode")
     lines.append("Accept-Encoding: identity")
@@ -714,13 +737,31 @@ class _Handler(socketserver.BaseRequestHandler):
         route = runtime.registry.resolve(path)
         if route is None:
             raise NotFoundError(f"no adapter serves path {path}")
+        # Pool-маршрут: свежий ключ из файла на каждый запрос, fail-closed до cache/тела/upstream.
+        self._pool_secret = ""
+        pool_key_file = snapshot.adapters[route.adapter].key_file
+        if pool_key_file:
+            if query:
+                srv.metrics.incr("pool_key_unavailable_invalid_request")
+                raise PoolKeyUnavailableError("invalid_request")
+            secret, failure = read_secret(pool_key_file)
+            if failure is not None:
+                srv.metrics.incr(f"pool_key_unavailable_{failure.reason}")
+                raise PoolKeyUnavailableError(failure.reason)
+            srv.metrics.incr("pool_key_ok")
+            self._pool_secret = secret.value
+            req.headers[:] = [(k, v) for k, v in req.headers if k.lower() not in POOL_CREDENTIAL_HEADERS]
         up_cfg = snapshot.upstreams[route.upstream]
-        lookup = srv.metadata_cache.lookup_or_acquire(
-            MetadataQuery(route.adapter, f"{up_cfg.host}:{up_cfg.port}", req.method, path, query, req.headers)
-        )
-        if lookup.kind == "hit" and lookup.entry is not None:
-            return self._send_cached_metadata(sock, lookup.entry)
-        self._meta_key = lookup.key if lookup.kind == "leader" else None
+        if pool_key_file:
+            # Секрет не участвует в cache-key: pool-маршрут полностью обходит metadata-cache.
+            self._meta_key = None
+        else:
+            lookup = srv.metadata_cache.lookup_or_acquire(
+                MetadataQuery(route.adapter, f"{up_cfg.host}:{up_cfg.port}", req.method, path, query, req.headers)
+            )
+            if lookup.kind == "hit" and lookup.entry is not None:
+                return self._send_cached_metadata(sock, lookup.entry)
+            self._meta_key = lookup.key if lookup.kind == "leader" else None
         try:
             inspector = self._read_request_body(sock, req, rest, cfg.body_buffer_max_bytes, cfg.body_timeout)
             self.model = inspector.model or model_from_path(path)
@@ -1007,7 +1048,9 @@ class _Handler(socketserver.BaseRequestHandler):
         body = inspector.view()
         try:
             up.settimeout(dl.clamp(timeout) if dl is not None else timeout)
-            up.sendall(build_upstream_request(req, route.path, query, upstream, len(body)))
+            up.sendall(
+                build_upstream_request(req, route.path, query, upstream, len(body), getattr(self, "_pool_secret", ""))
+            )
             if len(body):
                 if dl is not None:
                     up.settimeout(dl.clamp(timeout))

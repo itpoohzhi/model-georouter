@@ -16,7 +16,7 @@ from .proxy_pool import parse_proxy_url
 from .retry_budget import F08_V2_POLICY, F08_V2_RISK_ACK, validate_f08_v2
 
 # fmt: off
-__all__ = ["ALLOWED_ROUTE_DE_BACKENDS", "ALLOWED_ROUTE_DE_PORTS", "DEFAULT_F08_POLICY", "F08_V1_TOTAL_EGRESS_DEADLINE", "F08_V2_POLICY", "F08_V2_RISK_ACK", "FORBIDDEN_ROUTE_DE_PORTS", "ROUTE_DE_POOL", "GuardedConfig", "load_and_validate_config", "main", "validate", "validate_config", "validate_config_file", "validate_f08_deadline", "validate_inflight_limits", "validate_listen_host", "validate_route_de_pool"]
+__all__ = ["ALLOWED_ROUTE_DE_BACKENDS", "ALLOWED_ROUTE_DE_PORTS", "DEFAULT_F08_POLICY", "F08_V1_TOTAL_EGRESS_DEADLINE", "F08_V2_POLICY", "F08_V2_RISK_ACK", "FORBIDDEN_ROUTE_DE_PORTS", "ROUTE_DE_POOL", "GuardedConfig", "load_and_validate_config", "main", "validate", "validate_config", "validate_config_file", "validate_f08_deadline", "validate_inflight_limits", "validate_listen_host", "validate_pool_go_adapter", "validate_route_de_pool"]
 ROUTE_DE_POOL, DEFAULT_F08_POLICY, F08_V1_TOTAL_EGRESS_DEADLINE, _MISSING = "route-de", "v1", 40.0, object()
 ALLOWED_ROUTE_DE_PORTS: frozenset[int] = frozenset({10827, 10828, 10829})
 ALLOWED_ROUTE_DE_BACKENDS: frozenset[str] = frozenset(f"{LOOPBACK}:{p}" for p in ALLOWED_ROUTE_DE_PORTS)
@@ -81,9 +81,29 @@ def validate_route_de_pool(pool: ObjMap | PoolConfig, *, egress_id: object = _MI
         if ep.port in FORBIDDEN_ROUTE_DE_PORTS or ep.host != LOOPBACK or (require_allowed_ports and ep.port not in ALLOWED_ROUTE_DE_PORTS):
             raise ConfigError(f"pools.route-de.proxies[{idx}]: forbidden or non-dedicated DE proxy {ep.host}:{ep.port} (:{ep.port})")
     return raw_eg.strip() if isinstance(raw_eg, str) else ""
+def validate_pool_go_adapter(bridge: BridgeConfig) -> None:
+    """Инварианты pool-маршрута: `opencode-pool` — единственный носитель `key_file`.
+
+    Файл ключа не читается; путь `key_file` в сообщения не попадает (только имя поля).
+    """
+    pool = bridge.adapters.get("opencode-pool")
+    for name, adapter in bridge.adapters.items():
+        if name != "opencode-pool" and adapter.key_file:
+            raise ConfigError("adapters.key_file: allowed only for adapter 'opencode-pool'")
+    if pool is None:
+        return
+    if pool.prefixes != ("/pool-go/v1",):
+        raise ConfigError("adapters['opencode-pool'].prefixes: must be exactly ['/pool-go/v1']")
+    if pool.upstream != "opencode-ai":
+        raise ConfigError("adapters['opencode-pool'].upstream: must be 'opencode-ai'")
+    if not pool.key_file:
+        raise ConfigError("adapters['opencode-pool'].key_file: required for pool route")
+
+
 def _build_guarded(bridge: BridgeConfig, *, strict: bool) -> GuardedConfig:
     srv, eg_id = bridge.server, ""
     _ = validate_listen_host(srv.listen)
+    _ = validate_pool_go_adapter(bridge)
     if (pool := bridge.pools.get(ROUTE_DE_POOL)) is not None:
         raw_eg = getattr(pool, "egress_id", None)
         _ = validate_route_de_pool(pool, require_allowed_ports=False)

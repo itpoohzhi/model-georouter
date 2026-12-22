@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .base import ClientAdapter, clean_path
+from .base import ClientAdapter, clean_path, prefix_match
 
 EXACT_PATHS = {
     "/v1/responses": "/inference/openai/v1/responses",
@@ -35,3 +35,28 @@ class OpenCodeAdapter(ClientAdapter):
             if path.startswith(prefix):
                 return target + path[len(prefix) :]
         return path
+
+
+class OpenCodePoolAdapter(OpenCodeAdapter):
+    """Pool-маршрут `/pool-go/v1/*`: трансляция в `/go/v1/*` с делегированием нормализации базовому классу.
+
+    Ключ из `key_file` подставляется на каждый запрос слоем `bridge_server` (preflight);
+    адаптер отвечает только за эквивалентность путей `/pool-go/v1/X` ≡ `/go/v1/X`.
+    """
+
+    name = "opencode-pool"
+    pool_prefix = "/pool-go/v1"
+    go_prefix = "/go/v1"
+
+    def __init__(self, prefixes: tuple[str, ...], upstream: str, pool: str = "", key_file: str = ""):
+        super().__init__(prefixes, upstream, pool=pool)
+        self.key_file = key_file
+
+    def normalize(self, path: str) -> str:
+        cleaned = clean_path(path)
+        if prefix_match(cleaned, self.pool_prefix) and cleaned != self.pool_prefix:
+            return super().normalize(self.go_prefix + cleaned[len(self.pool_prefix) :])
+        return super().normalize(cleaned)
+
+
+__all__ = ["OpenCodeAdapter", "OpenCodePoolAdapter"]

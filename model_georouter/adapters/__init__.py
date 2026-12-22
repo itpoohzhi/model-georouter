@@ -10,10 +10,11 @@ from .base import AdapterRoute, ClientAdapter, PassthroughAdapter, clean_path
 from .cloudcode import CloudCodeAdapter
 from .cordis import CordisAdapter
 from .generic import GenericAdapter
-from .opencode import OpenCodeAdapter
+from .opencode import OpenCodeAdapter, OpenCodePoolAdapter
 
 ADAPTER_CLASSES: dict[str, type[ClientAdapter]] = {
     "opencode": OpenCodeAdapter,
+    "opencode-pool": OpenCodePoolAdapter,
     "cordis": CordisAdapter,
     "generic": GenericAdapter,
     "cloudcode": CloudCodeAdapter,
@@ -24,6 +25,8 @@ def _build_adapter(name: str, adapter: AdapterConfig) -> ClientAdapter:
     """Встроенное имя — свой класс; любое новое из конфига — passthrough со снятием префикса."""
     factory = ADAPTER_CLASSES.get(name)
     if factory is not None:
+        if name == "opencode-pool":
+            return factory(adapter.prefixes, adapter.upstream, pool=adapter.pool, key_file=adapter.key_file)
         return factory(adapter.prefixes, adapter.upstream, pool=adapter.pool)
     return PassthroughAdapter(adapter.prefixes, adapter.upstream, pool=adapter.pool, name=name)
 
@@ -66,6 +69,7 @@ __all__ = [
     "CordisAdapter",
     "GenericAdapter",
     "OpenCodeAdapter",
+    "OpenCodePoolAdapter",
     "PassthroughAdapter",
     "clean_path",
 ]

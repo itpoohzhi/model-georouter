@@ -67,6 +67,7 @@ class Req:
     path: str
     headers: dict[str, str]
     body: bytes
+    raw_head: bytes = b""
 
 
 def read_http_request(conn: socket.socket) -> Req | None:
@@ -87,7 +88,7 @@ def read_http_request(conn: socket.socket) -> Req | None:
         if not data:
             break
         body += data
-    return Req(method, path, headers, body[:length])
+    return Req(method, path, headers, body[:length], raw_head=head)
 
 
 class HttpUpstream(FakeServer):
