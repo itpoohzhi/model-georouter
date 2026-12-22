@@ -129,6 +129,7 @@ class AdapterConfig:
     prefixes: tuple[str, ...]
     upstream: str
     pool: str = ""
+    key_file: str = ""
 
 
 @dataclass(frozen=True)
@@ -384,6 +385,21 @@ def _parse_upstreams(raw: object) -> dict[str, UpstreamConfig]:
     return upstreams
 
 
+def _validate_pool_key_file(name: str, key_file: str, path: str) -> None:
+    """Инварианты `key_file`: только `opencode-pool`, абсолютный путь после `~`-экспансии, не `/dev/*`."""
+    if name == "opencode-pool":
+        if not key_file:
+            raise ConfigError(f"{path}.key_file: required for adapter 'opencode-pool'")
+    elif key_file:
+        raise ConfigError(f"{path}.key_file: allowed only for adapter 'opencode-pool'")
+    if key_file:
+        expanded = Path(key_file).expanduser()
+        if not expanded.is_absolute() or expanded == Path(expanded.root):
+            raise ConfigError(f"{path}.key_file: must be an absolute path after '~' expansion")
+        if str(expanded).startswith("/dev/"):
+            raise ConfigError(f"{path}.key_file: device paths are not allowed")
+
+
 def _parse_adapters(
     raw: object, upstreams: Mapping[str, UpstreamConfig], pools: Mapping[str, PoolConfig] | None = None
 ) -> dict[str, AdapterConfig]:
@@ -409,7 +425,16 @@ def _parse_adapters(
         pool = _string(section, "pool", default_pool, path)
         if "pool" in section and pool and pools is not None and pool not in pools:
             raise ConfigError(f"{path}.pool: unknown pool {pool!r}")
-        adapters[name] = AdapterConfig(prefixes, _string(section, "upstream", default_upstream, path), pool=pool)
+        key_file = _string(section, "key_file", "", path)
+        if name == "opencode-pool":
+            if prefixes != ("/pool-go/v1",):
+                raise ConfigError(f"{path}.prefixes: adapter 'opencode-pool' requires exactly ['/pool-go/v1']")
+            if _string(section, "upstream", default_upstream, path) != "opencode-ai":
+                raise ConfigError(f"{path}.upstream: adapter 'opencode-pool' requires upstream 'opencode-ai'")
+        _validate_pool_key_file(name, key_file, path)
+        adapters[name] = AdapterConfig(
+            prefixes, _string(section, "upstream", default_upstream, path), pool=pool, key_file=key_file
+        )
     for name, adapter in adapters.items():
         if adapter.upstream not in upstreams:
             raise ConfigError(f"adapters.{name}.upstream: unknown upstream {adapter.upstream!r}")
