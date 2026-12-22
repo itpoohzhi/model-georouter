@@ -10,7 +10,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from .config import FORBIDDEN_ROUTE_DE_PORTS, LOOPBACK, BridgeConfig, PoolConfig, parse_config
+from .config import (
+    FORBIDDEN_ROUTE_DE_PORTS,
+    LOOPBACK,
+    BridgeConfig,
+    PoolConfig,
+    parse_config,
+    validate_session_header_fields,
+)
 from .errors import ConfigError
 from .proxy_pool import parse_proxy_url
 from .retry_budget import F08_V2_POLICY, F08_V2_RISK_ACK, validate_f08_v2
@@ -90,6 +97,10 @@ def validate_pool_go_adapter(bridge: BridgeConfig) -> None:
     for name, adapter in bridge.adapters.items():
         if name != "opencode-pool" and adapter.key_file:
             raise ConfigError("adapters.key_file: allowed only for adapter 'opencode-pool'")
+        if name != "opencode-pool" and (adapter.session_header_enabled or adapter.session_header_value):
+            raise ConfigError(
+                "adapters.session_header_enabled/session_header_value: allowed only for adapter 'opencode-pool'"
+            )
     if pool is None:
         return
     if pool.prefixes != ("/pool-go/v1",):
@@ -98,6 +109,14 @@ def validate_pool_go_adapter(bridge: BridgeConfig) -> None:
         raise ConfigError("adapters['opencode-pool'].upstream: must be 'opencode-ai'")
     if not pool.key_file:
         raise ConfigError("adapters['opencode-pool'].key_file: required for pool route")
+    # Снимок мог быть собран в обход парсера: те же правила, что и при разборе.
+    _ = validate_session_header_fields(
+        "opencode-pool",
+        pool.session_header_enabled,
+        pool.session_header_value,
+        pool.key_file,
+        "adapters['opencode-pool']",
+    )
 
 
 def _build_guarded(bridge: BridgeConfig, *, strict: bool) -> GuardedConfig:

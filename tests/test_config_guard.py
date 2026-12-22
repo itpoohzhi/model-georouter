@@ -5,14 +5,93 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 import model_georouter.config_guard as cg
-from model_georouter.config import ConfigManager, parse_config
+from model_georouter.config import AdapterConfig, ConfigManager, parse_config
 from model_georouter.errors import ConfigError
+from tests.test_config import (
+    SESSION_ADAPTER,
+    SESSION_FOREIGN_CASES,
+    SESSION_INVALID_CASES,
+    SESSION_KEY_FILE,
+    SESSION_SENTINEL,
+    SESSION_VALID_CASES,
+)
 from tests.v3_types import ConfigData
+
+
+def _session_bridge(fields):
+    """Собирает снимок мимо парсера, чтобы ошибки ловил именно guard."""
+    bridge = parse_config(_valid_v3_config())
+    adapter = AdapterConfig(
+        prefixes=("/pool-go/v1",),
+        upstream="opencode-ai",
+        key_file=SESSION_KEY_FILE,
+        session_header_enabled=fields.get("session_header_enabled", False),
+        session_header_value=fields.get("session_header_value", ""),
+    )
+    return replace(bridge, adapters={**bridge.adapters, "opencode-pool": adapter})
+
+
+@pytest.mark.parametrize("fields, enabled, value", SESSION_VALID_CASES)
+def test_session_header_guard_valid(fields, enabled, value):
+    raw = _valid_v3_config()
+    raw["adapters"] = {"opencode-pool": {**SESSION_ADAPTER, "key_file": SESSION_KEY_FILE, **fields}}
+    bridge = parse_config(raw)
+    assert cg.validate_pool_go_adapter(bridge) is None
+    adapter = bridge.adapters["opencode-pool"]
+    assert isinstance(adapter, AdapterConfig)
+    assert adapter.session_header_enabled is enabled
+    assert adapter.session_header_value == value
+
+
+@pytest.mark.parametrize("fields, fragment, sentinel", SESSION_INVALID_CASES)
+def test_session_header_guard_invalid_snapshot(fields, fragment, sentinel):
+    with pytest.raises(ConfigError, match=fragment) as exc_info:
+        cg.validate_pool_go_adapter(_session_bridge(fields))
+    assert sentinel not in str(exc_info.value).partition(": ")[2]
+    if SESSION_SENTINEL in str(fields):
+        assert SESSION_SENTINEL not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("fields", SESSION_FOREIGN_CASES)
+def test_session_header_guard_foreign_raw_adapter(fields):
+    """Присутствие дефолтных ключей проверяется до потери этой информации в снимке."""
+    raw = _valid_v3_config()
+    raw["adapters"] = {"opencode": fields}
+    with pytest.raises(ConfigError, match="session_header") as exc_info:
+        cg.validate_config(raw)
+    assert SESSION_SENTINEL not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"session_header_enabled": True},
+        {"session_header_value": SESSION_SENTINEL},
+        {"session_header_enabled": True, "session_header_value": SESSION_SENTINEL},
+    ],
+)
+def test_session_header_guard_foreign_snapshot(fields):
+    bridge = _session_bridge({})
+    adapters = dict(bridge.adapters)
+    adapters["opencode"] = replace(adapters["opencode"], **fields)
+    with pytest.raises(ConfigError, match="session_header") as exc_info:
+        cg.validate_pool_go_adapter(replace(bridge, adapters=adapters))
+    assert SESSION_SENTINEL not in str(exc_info.value)
+
+
+def test_session_header_guard_requires_key_file():
+    bridge = _session_bridge({"session_header_enabled": True, "session_header_value": SESSION_SENTINEL})
+    adapters = dict(bridge.adapters)
+    adapters["opencode-pool"] = replace(adapters["opencode-pool"], key_file="")
+    with pytest.raises(ConfigError, match="key_file") as exc_info:
+        cg.validate_pool_go_adapter(replace(bridge, adapters=adapters))
+    assert SESSION_SENTINEL not in str(exc_info.value)
 
 
 def _valid_v3_config(

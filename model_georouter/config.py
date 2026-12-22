@@ -38,6 +38,7 @@ __all__ = [
     "default_log_dir",
     "load_config_file",
     "parse_config",
+    "validate_session_header_fields",
 ]
 
 LOGGER = get_logger("model_georouter.config")
@@ -57,6 +58,8 @@ DEFAULT_GEO_SIGNATURES = (
 )
 CONFIG_HOME = "~/.config/model-georouter"
 LEGACY_CONFIG_HOME = "~/.config/universal-ai-bridge"
+# Допустимое значение `x-opencode-session`; применяется только через `fullmatch`.
+_SESSION_HEADER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
 
 
 def _resolve_default(relative: str) -> str:
@@ -130,6 +133,8 @@ class AdapterConfig:
     upstream: str
     pool: str = ""
     key_file: str = ""
+    session_header_enabled: bool = False
+    session_header_value: str = ""
 
 
 @dataclass(frozen=True)
@@ -408,6 +413,30 @@ def _validate_pool_key_file(name: str, key_file: str, path: str) -> None:
             raise ConfigError(f"{path}.key_file: device paths are not allowed")
 
 
+def validate_session_header_fields(
+    name: str, enabled: object, value: object, key_file: str, path: str, *, present: bool = False
+) -> tuple[bool, str]:
+    """Единственные правила `session_header_*`; значение в текст ошибки не попадает.
+
+    `present` — поля явно заданы в секции: вне `opencode-pool` это ошибка даже с дефолтными значениями.
+    """
+    if name != "opencode-pool" and (present or enabled or value):
+        raise ConfigError(
+            f"{path}.session_header_enabled/session_header_value: allowed only for adapter 'opencode-pool'"
+        )
+    if not isinstance(enabled, bool):
+        raise ConfigError(f"{path}.session_header_enabled: expected boolean, got {type(enabled).__name__}")
+    if not isinstance(value, str):
+        raise ConfigError(f"{path}.session_header_value: expected string, got {type(value).__name__}")
+    if value and not _SESSION_HEADER_RE.fullmatch(value):
+        raise ConfigError(f"{path}.session_header_value: invalid format")
+    if enabled and not value:
+        raise ConfigError(f"{path}.session_header_value: required when session_header_enabled is true")
+    if enabled and not key_file:
+        raise ConfigError(f"{path}.key_file: required when session_header_enabled is true")
+    return enabled, value
+
+
 def _parse_adapters(
     raw: object, upstreams: Mapping[str, UpstreamConfig], pools: Mapping[str, PoolConfig] | None = None
 ) -> dict[str, AdapterConfig]:
@@ -442,8 +471,21 @@ def _parse_adapters(
         _validate_pool_key_file(name, key_file, path)
         # `~` раскрывается один раз при парсинге: в рантайме путь уже абсолютный.
         key_file = _expand_pool_key_file(key_file, path) if key_file else ""
+        session_enabled, session_value = validate_session_header_fields(
+            name,
+            section.get("session_header_enabled", False),
+            section.get("session_header_value", ""),
+            key_file,
+            path,
+            present="session_header_enabled" in section or "session_header_value" in section,
+        )
         adapters[name] = AdapterConfig(
-            prefixes, _string(section, "upstream", default_upstream, path), pool=pool, key_file=key_file
+            prefixes,
+            _string(section, "upstream", default_upstream, path),
+            pool=pool,
+            key_file=key_file,
+            session_header_enabled=session_enabled,
+            session_header_value=session_value,
         )
     for name, adapter in adapters.items():
         if adapter.upstream not in upstreams:
