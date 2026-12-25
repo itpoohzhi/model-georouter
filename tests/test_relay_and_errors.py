@@ -234,6 +234,21 @@ def test_head_parsing_and_client_head_rewrite():
         parse_response_head(b"NOPE\r\n\r\n")
 
 
+def test_build_client_head_preserves_transfer_encoding_when_listed_in_connection():
+    # Регрессия api.minimax.io: upstream шлёт Connection: Transfer-Encoding вместе с Transfer-Encoding:  chunked.
+    resp = parse_response_head(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n"
+        b"Transfer-Encoding:  chunked\r\nConnection: keep-alive\r\nConnection: Transfer-Encoding\r\n\r\n"
+    )
+    assert isinstance(framing_for_response("POST", 200, resp.headers), ChunkedFraming)
+    head = build_client_head(resp).decode()
+    assert "Transfer-Encoding: chunked\r\n" in head
+    assert "Connection: keep-alive" not in head
+    assert "Connection: Transfer-Encoding" not in head
+    assert head.count("Connection:") == 1
+    assert "Connection: close\r\n" in head
+
+
 # ───────────────────────────── SSERelay ─────────────────────────────
 
 
