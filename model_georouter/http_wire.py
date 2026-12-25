@@ -151,7 +151,9 @@ def parse_response_head(block: bytes) -> ResponseHead:
 
 def build_client_head(head: ResponseHead) -> bytes:
     """Голова ответа клиенту: hop-by-hop убраны, кроме `transfer-encoding` (тело идёт как есть)."""
-    skip = (HOP_BY_HOP - {"transfer-encoding"}) | connection_tokens(head.headers)
+    # Некоторые upstream (api.minimax.io) указывают Transfer-Encoding в заголовке Connection;
+    # без вычитания после объединения заголовок пропадает, а chunked-байты тела уходят как есть.
+    skip = (HOP_BY_HOP | connection_tokens(head.headers)) - {"transfer-encoding"}
     lines = [f"HTTP/1.1 {head.status} {head.reason}"]
     lines.extend(f"{key}: {value}" for key, value in head.headers if key.lower() not in skip)
     lines.append("Connection: close")
