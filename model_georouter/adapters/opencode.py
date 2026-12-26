@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from .base import ClientAdapter, clean_path, prefix_match
+
+if TYPE_CHECKING:
+    from ..config import UpstreamConfig
+
+_OPENCODE_TARGET_PREFIXES = ("/go/v1", "/zen/v1", "/zen/go/v1")
+_OPENCODE_HOSTS = frozenset({"opencode.ai", "www.opencode.ai"})
 
 EXACT_PATHS = {
     "/v1/responses": "/inference/openai/v1/responses",
@@ -59,4 +67,9 @@ class OpenCodePoolAdapter(OpenCodeAdapter):
         return super().normalize(cleaned)
 
 
-__all__ = ["OpenCodeAdapter", "OpenCodePoolAdapter"]
+def is_opencode_upstream_route(upstream: UpstreamConfig, target: str) -> bool:
+    """Возвращает True для маршрутов opencode.ai, которым требуется User-Agent: OpenCode."""
+    return target.startswith(_OPENCODE_TARGET_PREFIXES) or upstream.host.lower() in _OPENCODE_HOSTS
+
+
+__all__ = ["OpenCodeAdapter", "OpenCodePoolAdapter", "is_opencode_upstream_route"]
