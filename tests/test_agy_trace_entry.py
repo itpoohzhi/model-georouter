@@ -86,14 +86,9 @@ def test_flag_default_off_is_pure_passthrough(monkeypatch: pytest.MonkeyPatch) -
     middleware = trace.AgyTraceASGIMiddleware(app, sink=records.append)
     asyncio.run(middleware(scope, receive, send))
 
-    assert trace.is_georouter_trace_v2_enabled() is False
-    assert middleware.enabled is False
-    assert len(calls) == 1
-    assert calls[0][0] is scope
-    assert calls[0][1] is receive
-    assert calls[0][2] is send
-    assert scope["headers"] == before
-    assert records == []
+    assert trace.is_georouter_trace_v2_enabled() is False and middleware.enabled is False
+    assert len(calls) == 1 and calls[0][0] is scope and calls[0][1] is receive and calls[0][2] is send
+    assert scope["headers"] == before and records == []
 
 
 @pytest.mark.parametrize(
@@ -120,6 +115,7 @@ def test_extract_never_invents_an_id() -> None:
     assert trace.extract_correlation_id([]) is None
     assert trace.extract_correlation_id([("X-Correlation-Id-2", "id-1"), ("Date", "today")]) is None
     assert trace.extract_correlation_id([("X-Correlation-Id", "a"), ("x-correlation-id", "b")]) is None
+    assert trace.extract_correlation_id([("X-Correlation-Id", "id-1"), ("x-correlation-id", "id-1")]) is None
 
 
 def test_propagation_canonicalizes_and_preserves_other_headers() -> None:
@@ -133,8 +129,7 @@ def test_propagation_canonicalizes_and_preserves_other_headers() -> None:
     snapshot = list(headers)
     result = trace.propagate_correlation_header(headers, "new-1")
 
-    assert headers == snapshot
-    assert result is not headers
+    assert headers == snapshot and result is not headers
     assert [pair for pair in result if pair[0] != trace.CORRELATION_HEADER] == [snapshot[0], snapshot[2], snapshot[4]]
     assert [pair for pair in result if pair[0].lower() == "x-correlation-id"] == [("X-Correlation-Id", "new-1")]
 
@@ -143,8 +138,7 @@ def test_propagation_canonicalizes_and_preserves_other_headers() -> None:
 def test_propagation_leaves_headers_untouched_without_valid_id(bad_id: str | None) -> None:
     headers = [("Host", "h"), ("x-correlation-id", "old")]
     result = trace.propagate_correlation_header(headers, bad_id)
-    assert result == headers
-    assert result is not headers
+    assert result == headers and result is not headers
 
 
 def test_monotonic_timing_with_idempotent_first_byte() -> None:
@@ -166,8 +160,7 @@ def test_ttft_is_none_when_first_byte_never_occurred() -> None:
     context = trace.GeorouterTraceContext("id-1", clock_ns=clock)
     clock.advance_ms(5)
     record = context.finish(http_status=502)
-    assert record.ttft_ms is None
-    assert record.dur_ms == 5.0
+    assert (record.ttft_ms, record.dur_ms) == (None, 5.0)
 
 
 def test_finish_distinguishes_statuses() -> None:
@@ -192,6 +185,9 @@ def test_proxy_credentials_never_reach_the_record() -> None:
     assert "user" not in repr(record)
     assert "pa@ss" not in repr(record)
     assert record.model == "sonnet@20250101"
+    for bad in ("Bearer SECRET-X", "Cookie: sid=SECRET-Y", "token=SECRET-Z"):
+        redacted = trace.GeorouterTraceContext("id-1", model=bad, pool=bad).finish(not_reached_reason=bad)
+        assert (redacted.model, redacted.pool, redacted.not_reached_reason) == ("redacted",) * 3
 
 
 def test_join_separates_observed_not_reached_and_missing() -> None:
@@ -226,6 +222,8 @@ def test_conflicting_duplicate_does_not_overwrite_first_observed() -> None:
     joined, rejected = trace.audit_georouter_joins(["a"], [skipped, first])
     assert joined["a"] is first
     assert rejected == 1
+    assert trace.audit_georouter_joins(["a"], [first, conflict, conflict]) == ({"a": first}, 1)
+    assert trace.audit_georouter_joins(["a"], [skipped, first, skipped]) == ({"a": first}, 1)
 
 
 def test_asgi_middleware_observes_without_altering_response() -> None:
@@ -267,6 +265,7 @@ def test_asgi_broken_sink_does_not_break_response() -> None:
     script = [(1, {"type": "http.response.start", "status": 200, "headers": []})]
     middleware = trace.AgyTraceASGIMiddleware(scripted_app(clock, script), enabled=True, sink=sink, clock_ns=clock)
     assert drive(middleware, http_scope()) == [script[0][1]]
+    assert middleware.sink_errors == 1
 
 
 def test_asgi_non_http_scope_is_not_traced() -> None:
@@ -288,3 +287,14 @@ def test_module_imports_stdlib_only() -> None:
             roots.add((node.module or "").split(".")[0])
     assert roots <= set(sys.stdlib_module_names)
     assert "logging" not in roots
+
+
+def test_c2_schema_future_and_exports() -> None:
+    import model_georouter
+
+    for mod in (model_georouter, trace):
+        assert mod.__file__ is not None
+        assert Path(mod.__file__).read_text(encoding="utf-8").splitlines()[0] == "from __future__ import annotations"
+    assert "__version__" not in model_georouter.__all__ and model_georouter.__version__ == "1.0.0"
+    joined, rejected = trace.audit_georouter_joins(["a"], [observed("a", schema="agy-georouter-trace/1")])
+    assert (joined["a"].status, rejected) == ("missing", 1)

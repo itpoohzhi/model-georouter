@@ -1,19 +1,17 @@
-"""Routing-neutral correlation tracing for the georouter hop (W10, CLM-08).
-
-Offers header-list helpers for the stdlib bridge server and a minimal ASGI wrapper.
-Stdlib-only. Performs no I/O, never logs, and never touches routing, auth headers or bodies.
-Hops are joined strictly by correlation id, never by timestamp.
-"""
-
 from __future__ import annotations
 
-import contextlib
+# Routing-neutral correlation tracing for the georouter hop (W10, CLM-08).
+#
+# Offers header-list helpers for the stdlib bridge server and a minimal ASGI wrapper.
+# Stdlib-only. Performs no I/O, never logs, and never touches routing, auth headers or bodies.
+# Hops are joined strictly by correlation id, never by timestamp.
 import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from enum import StrEnum
+from typing import Any
 
 CORRELATION_HEADER = "X-Correlation-Id"
 FLAG_GEOROUTER_TRACE_V2 = "GEOROUTER_TRACE_V2_ENABLED"
@@ -21,7 +19,15 @@ HOP_GEOROUTER = "georouter"
 TRACE_SCHEMA = "agy-georouter-trace/2"
 REASON_DECLARED_NOT_REACHED = "declared_not_reached"
 
-HopStatus = Literal["observed", "not_reached", "missing"]
+
+class HopStatus(StrEnum):
+    """Outcome status of a georouter hop."""
+
+    OBSERVED = "observed"
+    NOT_REACHED = "not_reached"
+    MISSING = "missing"
+
+
 Scope = MutableMapping[str, Any]
 Message = MutableMapping[str, Any]
 Receive = Callable[[], Awaitable[Message]]
@@ -31,6 +37,10 @@ ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 _CORRELATION_HEADER_LOWER = CORRELATION_HEADER.lower()
 _CORRELATION_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _CREDENTIALS_RE = re.compile(r"[^\s:@]*:\S*@")
+_SENSITIVE_RE = re.compile(
+    r"bearer\s|basic\s|authorization|cookie|passw(?:or)?d|secret|token|api[-_]?key",
+    re.IGNORECASE,
+)
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _NS_PER_MS = 1_000_000
 
@@ -59,8 +69,8 @@ def extract_correlation_id(headers: Sequence[tuple[str, str]] | Mapping[str, str
     if not headers:
         return None
     pairs = headers.items() if isinstance(headers, Mapping) else headers
-    found = {validate_correlation_id(value) for name, value in pairs if _is_correlation_name(name)}
-    return found.pop() if len(found) == 1 else None
+    found = [validate_correlation_id(value) for name, value in pairs if _is_correlation_name(name)]
+    return found[0] if len(found) == 1 else None
 
 
 def propagate_correlation_header(headers: list[tuple[str, str]], correlation_id: str | None) -> list[tuple[str, str]]:
@@ -76,8 +86,12 @@ def propagate_correlation_header(headers: list[tuple[str, str]], correlation_id:
 
 
 def _redact(label: str | None) -> str | None:
-    """Strip `user:pass@` style credentials from a free-form label."""
-    return None if label is None else _CREDENTIALS_RE.sub("***@", label)
+    """Redact sensitive patterns and `user:pass@` style credentials from a free-form label."""
+    if label is None:
+        return None
+    if _SENSITIVE_RE.search(label):
+        return "redacted"
+    return _CREDENTIALS_RE.sub("***@", label)
 
 
 @dataclass(frozen=True)
@@ -86,7 +100,7 @@ class GeorouterHopRecord:
 
     correlation_id: str | None
     hop: str = HOP_GEOROUTER
-    status: HopStatus = "observed"
+    status: HopStatus = HopStatus.OBSERVED
     http_status: int | None = None
     ttft_ms: float | None = None
     dur_ms: float | None = None
@@ -124,7 +138,7 @@ class GeorouterTraceContext:
         if not_reached_reason is not None:
             return GeorouterHopRecord(
                 correlation_id=self.correlation_id,
-                status="not_reached",
+                status=HopStatus.NOT_REACHED,
                 http_status=http_status,
                 model=self.model,
                 pool=self.pool,
@@ -132,7 +146,7 @@ class GeorouterTraceContext:
             )
         return GeorouterHopRecord(
             correlation_id=self.correlation_id,
-            status="missing" if self.correlation_id is None else "observed",
+            status=HopStatus.MISSING if self.correlation_id is None else HopStatus.OBSERVED,
             http_status=http_status,
             ttft_ms=self._elapsed_ms(self._first_byte_ns),
             dur_ms=self._elapsed_ms(self._clock_ns()),
@@ -148,17 +162,17 @@ def _is_joinable(record: GeorouterHopRecord, expected: Mapping[str, None]) -> bo
     """Only georouter evidence carrying an expected id may take part in a join."""
     if record.correlation_id is None or record.correlation_id not in expected:
         return False
-    return record.hop == HOP_GEOROUTER and record.status != "missing"
+    return record.schema == TRACE_SCHEMA and record.hop == HOP_GEOROUTER and record.status != HopStatus.MISSING
 
 
 def _absent_record(correlation_id: str, not_reached_ids: frozenset[str]) -> GeorouterHopRecord:
     if correlation_id in not_reached_ids:
         return GeorouterHopRecord(
             correlation_id=correlation_id,
-            status="not_reached",
+            status=HopStatus.NOT_REACHED,
             not_reached_reason=REASON_DECLARED_NOT_REACHED,
         )
-    return GeorouterHopRecord(correlation_id=correlation_id, status="missing")
+    return GeorouterHopRecord(correlation_id=correlation_id, status=HopStatus.MISSING)
 
 
 def audit_georouter_joins(
@@ -174,17 +188,22 @@ def audit_georouter_joins(
     """
     expected = dict.fromkeys(expected_ids)
     accepted: dict[str, GeorouterHopRecord] = {}
+    seen: set[GeorouterHopRecord] = set()
     rejected = 0
     for record in records:
-        if not _is_joinable(record, expected):
+        cid = record.correlation_id
+        if cid is None or not _is_joinable(record, expected):
             rejected += 1
             continue
-        current = accepted.setdefault(record.correlation_id, record)
+        if record in seen:
+            continue
+        seen.add(record)
+        current = accepted.setdefault(cid, record)
         if current == record:
             continue
         rejected += 1
-        if current.status != "observed" and record.status == "observed":
-            accepted[record.correlation_id] = record
+        if current.status != HopStatus.OBSERVED and record.status == HopStatus.OBSERVED:
+            accepted[cid] = record
     joined = {cid: accepted.get(cid) or _absent_record(cid, not_reached_ids) for cid in expected}
     return joined, rejected
 
@@ -223,6 +242,7 @@ class AgyTraceASGIMiddleware:
         self.app = app
         self.enabled = is_georouter_trace_v2_enabled() if enabled is None else enabled
         self.sink = sink
+        self.sink_errors: int = 0
         self._clock_ns = clock_ns
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -253,5 +273,7 @@ class AgyTraceASGIMiddleware:
         if self.sink is None:
             return
         # Tracing is best-effort: a broken sink must never break the proxied response.
-        with contextlib.suppress(Exception):
+        try:
             self.sink(record)
+        except Exception:  # noqa: BLE001 - best-effort sink must never break proxied response
+            self.sink_errors += 1

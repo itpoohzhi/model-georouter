@@ -1,5 +1,6 @@
-"""Universal AI Smart Bridge: локальный L7-шлюз с маршрутизацией моделей по egress-пулам."""
+from __future__ import annotations
 
+# Universal AI Smart Bridge: локальный L7-шлюз с маршрутизацией моделей по egress-пулам.
 from collections.abc import Callable, Mapping, Sequence
 
 from .agy_trace_entry import (
@@ -22,7 +23,6 @@ __all__ = [
     "AgyTraceASGIMiddleware",
     "GeorouterHopRecord",
     "GeorouterTraceContext",
-    "__version__",
     "build_agy_trace_middleware",
     "create_georouter_trace_context",
     "is_georouter_trace_v2_enabled",
