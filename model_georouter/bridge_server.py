@@ -509,7 +509,7 @@ def build_upstream_request(
     default_port = 443 if upstream.use_tls else 80
     host_header = upstream.host if upstream.port == default_port else f"{upstream.host}:{upstream.port}"
     target = upstream.base_path + path + (f"?{query}" if query else "")
-    _opencode_route = is_opencode_upstream_route(upstream, target)
+    _opencode_route = is_opencode_upstream_route(upstream, path)
     skip = SKIPPED_REQUEST_HEADERS | HOP_BY_HOP | connection_tokens(req.headers)
     skip = skip | {"user-agent"} if _opencode_route else skip
     if pool_secret:

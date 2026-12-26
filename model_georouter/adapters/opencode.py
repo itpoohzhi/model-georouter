@@ -67,9 +67,17 @@ class OpenCodePoolAdapter(OpenCodeAdapter):
         return super().normalize(cleaned)
 
 
-def is_opencode_upstream_route(upstream: UpstreamConfig, target: str) -> bool:
+def _canonical_upstream_path(base_path: str, path: str) -> str:
+    segments = [seg for raw in (base_path, path) for seg in raw.split("?", 1)[0].split("/") if seg]
+    return "/" + "/".join(segments)
+
+
+def is_opencode_upstream_route(upstream: UpstreamConfig, path: str) -> bool:
     """Возвращает True для маршрутов opencode.ai, которым требуется User-Agent: OpenCode."""
-    return target.startswith(_OPENCODE_TARGET_PREFIXES) or upstream.host.lower() in _OPENCODE_HOSTS
+    if upstream.host.lower() in _OPENCODE_HOSTS:
+        return True
+    canonical = _canonical_upstream_path(upstream.base_path, path)
+    return any(prefix_match(canonical, prefix) for prefix in _OPENCODE_TARGET_PREFIXES)
 
 
 __all__ = ["OpenCodeAdapter", "OpenCodePoolAdapter", "is_opencode_upstream_route"]
