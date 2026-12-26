@@ -10,8 +10,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
-from enum import StrEnum
-from typing import Any
+from typing import Any, Final, Literal
 
 CORRELATION_HEADER = "X-Correlation-Id"
 FLAG_GEOROUTER_TRACE_V2 = "GEOROUTER_TRACE_V2_ENABLED"
@@ -20,12 +19,10 @@ TRACE_SCHEMA = "agy-georouter-trace/2"
 REASON_DECLARED_NOT_REACHED = "declared_not_reached"
 
 
-class HopStatus(StrEnum):
-    """Outcome status of a georouter hop."""
-
-    OBSERVED = "observed"
-    NOT_REACHED = "not_reached"
-    MISSING = "missing"
+HopStatus = Literal["observed", "not_reached", "missing"]
+STATUS_OBSERVED: Final[HopStatus] = "observed"
+STATUS_NOT_REACHED: Final[HopStatus] = "not_reached"
+STATUS_MISSING: Final[HopStatus] = "missing"
 
 
 Scope = MutableMapping[str, Any]
@@ -100,7 +97,7 @@ class GeorouterHopRecord:
 
     correlation_id: str | None
     hop: str = HOP_GEOROUTER
-    status: HopStatus = HopStatus.OBSERVED
+    status: HopStatus = STATUS_OBSERVED
     http_status: int | None = None
     ttft_ms: float | None = None
     dur_ms: float | None = None
@@ -138,7 +135,7 @@ class GeorouterTraceContext:
         if not_reached_reason is not None:
             return GeorouterHopRecord(
                 correlation_id=self.correlation_id,
-                status=HopStatus.NOT_REACHED,
+                status=STATUS_NOT_REACHED,
                 http_status=http_status,
                 model=self.model,
                 pool=self.pool,
@@ -146,7 +143,7 @@ class GeorouterTraceContext:
             )
         return GeorouterHopRecord(
             correlation_id=self.correlation_id,
-            status=HopStatus.MISSING if self.correlation_id is None else HopStatus.OBSERVED,
+            status=STATUS_MISSING if self.correlation_id is None else STATUS_OBSERVED,
             http_status=http_status,
             ttft_ms=self._elapsed_ms(self._first_byte_ns),
             dur_ms=self._elapsed_ms(self._clock_ns()),
@@ -162,17 +159,17 @@ def _is_joinable(record: GeorouterHopRecord, expected: Mapping[str, None]) -> bo
     """Only georouter evidence carrying an expected id may take part in a join."""
     if record.correlation_id is None or record.correlation_id not in expected:
         return False
-    return record.schema == TRACE_SCHEMA and record.hop == HOP_GEOROUTER and record.status != HopStatus.MISSING
+    return record.schema == TRACE_SCHEMA and record.hop == HOP_GEOROUTER and record.status != STATUS_MISSING
 
 
 def _absent_record(correlation_id: str, not_reached_ids: frozenset[str]) -> GeorouterHopRecord:
     if correlation_id in not_reached_ids:
         return GeorouterHopRecord(
             correlation_id=correlation_id,
-            status=HopStatus.NOT_REACHED,
+            status=STATUS_NOT_REACHED,
             not_reached_reason=REASON_DECLARED_NOT_REACHED,
         )
-    return GeorouterHopRecord(correlation_id=correlation_id, status=HopStatus.MISSING)
+    return GeorouterHopRecord(correlation_id=correlation_id, status=STATUS_MISSING)
 
 
 def audit_georouter_joins(
@@ -202,7 +199,7 @@ def audit_georouter_joins(
         if current == record:
             continue
         rejected += 1
-        if current.status != HopStatus.OBSERVED and record.status == HopStatus.OBSERVED:
+        if current.status != STATUS_OBSERVED and record.status == STATUS_OBSERVED:
             accepted[cid] = record
     joined = {cid: accepted.get(cid) or _absent_record(cid, not_reached_ids) for cid in expected}
     return joined, rejected
