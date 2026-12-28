@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from .base import ClientAdapter, clean_path, prefix_match
+
+if TYPE_CHECKING:
+    from ..config import UpstreamConfig
+
+_OPENCODE_TARGET_PREFIXES = ("/go/v1", "/zen/v1", "/zen/go/v1")
+_OPENCODE_HOSTS = frozenset({"opencode.ai", "www.opencode.ai"})
 
 EXACT_PATHS = {
     "/v1/responses": "/inference/openai/v1/responses",
@@ -59,4 +67,17 @@ class OpenCodePoolAdapter(OpenCodeAdapter):
         return super().normalize(cleaned)
 
 
-__all__ = ["OpenCodeAdapter", "OpenCodePoolAdapter"]
+def _canonical_upstream_path(base_path: str, path: str) -> str:
+    segments = [seg for raw in (base_path, path) for seg in raw.split("?", 1)[0].split("/") if seg]
+    return "/" + "/".join(segments)
+
+
+def is_opencode_upstream_route(upstream: UpstreamConfig, path: str) -> bool:
+    """Возвращает True для маршрутов opencode.ai, которым требуется User-Agent: OpenCode."""
+    if upstream.host.lower() in _OPENCODE_HOSTS:
+        return True
+    canonical = _canonical_upstream_path(upstream.base_path, path)
+    return any(prefix_match(canonical, prefix) for prefix in _OPENCODE_TARGET_PREFIXES)
+
+
+__all__ = ["OpenCodeAdapter", "OpenCodePoolAdapter", "is_opencode_upstream_route"]

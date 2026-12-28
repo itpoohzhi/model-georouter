@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from . import SERVICE_NAME, SERVICE_NAME_ALIASES, __version__, config_guard, egress_admission, egress_hedge
 from ._typing import override
 from .adapters import AdapterRegistry, AdapterRoute, AdminAdapter, ClientAdapter
+from .adapters.opencode import is_opencode_upstream_route
 from .config import BridgeConfig, ConfigManager, PoolConfig, ServerConfig, UpstreamConfig
 from .egress_policy_helpers import (
     bounded_max_attempts,
@@ -508,10 +509,9 @@ def build_upstream_request(
     default_port = 443 if upstream.use_tls else 80
     host_header = upstream.host if upstream.port == default_port else f"{upstream.host}:{upstream.port}"
     target = upstream.base_path + path + (f"?{query}" if query else "")
-    _opencode_route = upstream.base_path.startswith(("/go/v1", "/zen/v1"))
+    _opencode_route = is_opencode_upstream_route(upstream, path)
     skip = SKIPPED_REQUEST_HEADERS | HOP_BY_HOP | connection_tokens(req.headers)
-    if _opencode_route:
-        skip = skip | {"user-agent"}
+    skip = skip | {"user-agent"} if _opencode_route else skip
     if pool_secret:
         skip = skip | {"authorization"}
     lines = [f"{req.method} {target} HTTP/1.1", f"Host: {host_header}"]
