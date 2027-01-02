@@ -1065,7 +1065,9 @@ class _Handler(socketserver.BaseRequestHandler):
                     query,
                     upstream,
                     len(body),
-                    self._rotation.secret if self._rotation is not None else getattr(self, "_pool_secret", ""),
+                    self._rotation.secret_for_send(self)
+                    if self._rotation is not None
+                    else getattr(self, "_pool_secret", ""),
                     getattr(self, "_pool_session", ""),
                 )
             )

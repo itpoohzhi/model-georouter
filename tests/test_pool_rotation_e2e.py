@@ -20,7 +20,8 @@ from model_georouter import bridge_server, pool_rotation, retry_budget
 from model_georouter.config import ConfigManager
 from model_georouter.http_wire import RequestHead, ResponseHead
 from model_georouter.pool_lease_client import LeaseClientError, LeaseErrorReason, PoolLeaseClient
-from model_georouter.pool_rotation import classify_quota_429, derive_session_id
+from model_georouter.pool_quota import classify_quota_429
+from model_georouter.pool_rotation import derive_session_id
 from tests.helpers import HttpUpstream, chunk, http_request, parse_response, request_bytes, respond
 from tests.test_pool_go_route import STALE_HEADERS, write_key
 from tests.test_pool_lease_client import (
@@ -179,10 +180,9 @@ def test_non_quota_response_relayed_without_replay(scenario, track, start_bridge
 @pytest.mark.parametrize("failure", ["duplicate", "no-slot", "rejected", "timeout", "active", "second-quota", "eof"])
 def test_failed_switch_returns_original_chunked_response(scenario, track, start_bridge, failure) -> None:
     lease, server = scenario
-    if failure == "duplicate":
-        lease.second_slot = "A"
-    if failure == "no-slot":
-        lease.second_slot = ""
+    if failure in {"duplicate", "no-slot"}:
+        lease.second_slot = "A" if failure == "duplicate" else ""
+    unconfirmed = failure in {"rejected", "timeout", "active"}
     if failure in {"rejected", "active"}:
         lease.account_reply = lambda req: rpc_result(req, receipt_result(failure != "rejected", "ACTIVE"))
     stop = Event()
@@ -197,13 +197,19 @@ def test_failed_switch_returns_original_chunked_response(scenario, track, start_
             respond(conn, 429, QUOTA + b" ")
 
     upstream = track(HttpUpstream(upstream_reply))
+    bridge = _rotation_bridge(start_bridge, upstream, server, failover=True)
     try:
-        response = _request(_rotation_bridge(start_bridge, upstream, server, failover=True).port)
+        response = _request(bridge.port)
     finally:
         stop.set()
     assert response.status == 429 and response.body_raw == wire and response.headers["retry-after"] == "17"
     assert len(upstream.requests) == (2 if failure in {"second-quota", "eof"} else 1)
-    assert sum(lease.acquires.values()) == (1 if failure in {"rejected", "timeout", "active"} else 2)
+    assert sum(lease.acquires.values()) == (1 if unconfirmed else 2)
+    if unconfirmed:
+        first, final = lease.reports
+        assert first == final and final["reason"] == "QUOTA_EXHAUSTED"
+        assert bridge.server.metrics.snapshot()["pool_lease_settle_unconfirmed"] == 1
+        return
     tail = {"duplicate": ("TRANSIENT",), "eof": ("TRANSIENT",), "second-quota": ("ACCOUNT",)}
     _assert_reports(lease, "ACCOUNT", *tail.get(failure, ()))
 
@@ -267,10 +273,10 @@ def local_request(monkeypatch, tmp_path):
         yield handler, upstream, rpc, raw
 
 
-def _serve_local(handler, path=PATH):
+def _serve_local(handler, path=PATH, *, headers=None):
     client = handler.request
     client.sendall.reset_mock()
-    client.recv.return_value = request_bytes("POST", path, BODY, STALE_HEADERS)
+    client.recv.return_value = request_bytes("POST", path, BODY, {**STALE_HEADERS, **(headers or {})})
     handler.handle()
     return parse_response(b"".join(call.args[0] for call in client.sendall.call_args_list))
 
@@ -369,7 +375,7 @@ def test_grant_expiry_fails_closed(local_request, monkeypatch, attempt, expire_a
         assert response.status == 429 and response.body_raw == QUOTA
     assert [call.args[1]["scope"] for call in rpc.call_args_list if call.args[0] == "report_outcome"] == ["ACCOUNT"] * (
         attempt - 1
-    )
+    ) + ["TRANSIENT"]
 
 
 @pytest.mark.parametrize("attempt", [1, 2])
@@ -400,7 +406,8 @@ def test_quota_reporting_respects_remaining_deadline(local_request, monkeypatch,
     assert response.status == 429 and response.body_raw == QUOTA
     assert reads.call_count == attempt
     assert [call.args[0] for call in rpc.call_args_list].count("acquire_lease") == attempt
-    assert timeouts == [1.0] * (attempt - 1) + ([remaining] if remaining else [])
+    quota_timeouts = ([remaining] if remaining else []) + ([1.0] if not remaining or timed_out else [])
+    assert timeouts == [1.0] * (attempt - 1) + quota_timeouts
 
 
 def test_sse_error_after_downstream_commit_does_not_replay(scenario, track, start_bridge) -> None:

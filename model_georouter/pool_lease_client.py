@@ -243,10 +243,10 @@ class PoolLeaseClient:
         return _grant(self._rpc("acquire_lease", params, options.get("timeout_s", 1.0)), params)
 
     def report_outcome(
-        self, grant: LeaseGrant, *, timeout_s: float = 1.0, **outcome: Unpack[_Outcome]
+        self, grant: LeaseGrant, *, timeout_s: float = 1.0, request_id: str | None = None, **outcome: Unpack[_Outcome]
     ) -> OutcomeReceipt:
         params = {
-            "request_id": uuid4().hex,
+            "request_id": uuid4().hex if request_id is None else request_id,
             "lease_id": grant.lease_id,
             "session_id": grant.session_id,
             "revision": grant.revision,
