@@ -1,0 +1,340 @@
+"""Сквозные проверки lease-режима OpenCode Go на локальных сокетах."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import logging
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from threading import Event, Lock
+
+import pytest
+
+from model_georouter import bridge_server
+from model_georouter.config import ConfigManager
+from model_georouter.http_wire import RequestHead
+from model_georouter.pool_rotation import classify_quota_429, derive_session_id
+from tests.helpers import HttpUpstream, chunk, http_request, respond
+from tests.test_pool_go_route import STALE_HEADERS, write_key
+from tests.test_pool_lease_client import (
+    FakeLeaseServer,
+    grant_result,
+    lease_path,
+    receipt_result,
+    rpc_error,
+    rpc_result,
+)
+from tests.test_pool_rotation_config import lease_config
+
+__all__ = ["lease_path"]
+
+PATH = "/pool-go/v1/chat/completions"
+BODY = b'{"model":"test-model","messages":[{"role":"user","content":"hi"}]}'
+QUOTA = b'{"error":{"type":"GoUsageLimitError"},"metadata":{"product":"go"}}'
+TOKEN_A, TOKEN_B, FILE_TOKEN = "fixture-lease-credential-A", "fixture-lease-credential-B", "fixture-file-credential"
+RAW_SESSION = "fixture-opencode-session"
+
+
+class LeaseScenario:
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.acquires = Counter()
+        self.reports = []
+        self.second_slot = "B"
+        self.acquire_error = False
+        self.account_reply = lambda request: rpc_result(request, receipt_result())
+
+    def __call__(self, request):
+        params = request["params"]
+        if request["method"] == "acquire_lease":
+            with self.lock:
+                session = params["session_id"]
+                self.acquires[session] += 1
+                attempt = self.acquires[session]
+            if self.acquire_error or (attempt > 1 and not self.second_slot):
+                return rpc_error(request)
+            slot, token = ("A", TOKEN_A) if attempt == 1 else (self.second_slot, TOKEN_B)
+            return rpc_result(request, grant_result(params, slot, token, f"{session}-{attempt}"))
+        self.reports.append(params)
+        if params["scope"] == "ACCOUNT":
+            return self.account_reply(request)
+        return rpc_result(request, receipt_result())
+
+
+@pytest.fixture
+def scenario(lease_path, track):
+    lease = LeaseScenario()
+    return lease, track(FakeLeaseServer(lease_path, lease))
+
+
+def _request(port, *, path=PATH, body=BODY, headers=None, method="POST"):
+    return http_request(port, method, path, body, {**STALE_HEADERS, **(headers or {})})
+
+
+def _rotation_bridge(start_bridge, upstream, server, *, failover: bool = False):
+    raw = lease_config(server.path, port=upstream.port)
+    raw["server"]["breaker_failure_threshold"] = 1
+    if failover:
+        raw["pools"]["alternative"] = {"type": "direct"}
+        raw["geo_fallback_pool"] = "alternative"
+        raw["failover"] = {"enabled": True, "rps_peak": 10.0, "sla_p99_seconds": 1.0}
+    bridge = start_bridge(raw)
+    if failover:
+        bridge.prime_replay_tokens()
+    return bridge
+
+
+def _assert_reports(lease, *expected) -> None:
+    assert [(report["scope"], report["target"], report["reason"]) for report in lease.reports] == [
+        ("ACCOUNT", "@lease-account", "QUOTA_EXHAUSTED") if scope == "ACCOUNT" else ("TRANSIENT", "egress-test", "")
+        for scope in expected
+    ]
+    assert all(report["healthy"] is False and report["revision"] == 1 for report in lease.reports)
+    assert len({report["lease_id"] for report in lease.reports}) == len(lease.reports)
+
+
+@pytest.mark.parametrize("encoding", ["identity", "gzip"])
+def test_quota_switches_slot_and_replays_same_request(scenario, track, start_bridge, caplog, encoding) -> None:
+    lease, server = scenario
+    caplog.set_level(logging.INFO, logger=bridge_server.LOGGER.name)
+
+    def upstream_reply(conn, req):
+        if req.headers["authorization"] == f"Bearer {TOKEN_A}":
+            body = gzip.compress(QUOTA) if encoding == "gzip" else QUOTA
+            respond(conn, 429, body, {"Content-Encoding": encoding})
+        else:
+            respond(conn, 200, b"slot B")
+
+    upstream = track(HttpUpstream(upstream_reply))
+    bridge = _rotation_bridge(start_bridge, upstream, server)
+    response = _request(bridge.port, headers={"X-OpenCode-Session": RAW_SESSION})
+    assert (response.status, response.body) == (200, b"slot B")
+    first, second = upstream.requests
+    assert first.body == second.body == BODY and first.path == second.path
+    assert [req.headers["authorization"] for req in (first, second)] == [f"Bearer {TOKEN_A}", f"Bearer {TOKEN_B}"]
+    assert all(
+        req.headers["x-opencode-session"] == RAW_SESSION and "x-api-key" not in req.headers for req in (first, second)
+    )
+    assert [rpc["method"] for rpc in server.requests] == ["acquire_lease", "report_outcome"] * 2
+    a, _, b, _ = [rpc["params"] for rpc in server.requests]
+    session = f"georouter:{sha256(RAW_SESSION.encode()).hexdigest()[:16]}"
+    assert a["session_id"] == b["session_id"] == session and a["operation_id"] != b["operation_id"]
+    _assert_reports(lease, "ACCOUNT", "TRANSIENT")
+    assert RAW_SESSION not in str(server.requests)
+    for private in (TOKEN_A, TOKEN_B, RAW_SESSION, "STALE-CLIENT-KEY"):
+        assert private not in caplog.text
+    assert bridge_server._breaker("opencode-ai", "direct").oldest_opened_at() is None
+    assert bridge.slots_idle()
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "headers"),
+    [
+        (429, b'{"error":{"type":"RateLimitError"}}', {}),
+        (402, QUOTA, {}),
+        (403, QUOTA, {}),
+        (429, b"", {"Retry-After": "14"}),
+        (429, b'{"error":{"message":"GoUsageLimitError"}}', {}),
+        (429, QUOTA.replace(b'"go"', b'"zen"'), {}),
+        (429, QUOTA + b"\xff", {}),
+        (429, QUOTA + b" " * 65536, {}),
+        (429, gzip.compress(QUOTA + b" " * 65536), {"Content-Encoding": "gzip"}),
+        (429, gzip.compress(QUOTA)[:-5], {"Content-Encoding": "gzip"}),
+        (429, b"data: " + QUOTA + b"\n\n", {}),
+        (429, QUOTA, {"Content-Type": "text/event-stream; charset=utf-8"}),
+    ],
+    ids=[
+        "generic",
+        "402",
+        "403",
+        "retry-after",
+        "substring",
+        "product",
+        "utf8",
+        "large",
+        "gzip-large",
+        "gzip-broken",
+        "sse-body",
+        "sse-type",
+    ],
+)
+def test_non_quota_response_relayed_without_replay(scenario, track, start_bridge, status, body, headers) -> None:
+    lease, server = scenario
+    upstream = track(HttpUpstream(lambda conn, _req: respond(conn, status, body, headers)))
+    bridge = _rotation_bridge(start_bridge, upstream, server)
+    response = _request(bridge.port)
+    assert (response.status, response.body) == (status, body)
+    assert all(response.headers[name.lower()] == value for name, value in headers.items())
+    assert len(upstream.requests) == 1 and len(server.requests) == 2
+    _assert_reports(lease, "TRANSIENT")
+
+
+@pytest.mark.parametrize("failure", ["duplicate", "no-slot", "rejected", "timeout", "active", "second-quota", "eof"])
+def test_failed_switch_returns_original_chunked_response(scenario, track, start_bridge, failure) -> None:
+    lease, server = scenario
+    if failure == "duplicate":
+        lease.second_slot = "A"
+    if failure == "no-slot":
+        lease.second_slot = ""
+    if failure in {"rejected", "active"}:
+        lease.account_reply = lambda req: rpc_result(req, receipt_result(failure != "rejected", "ACTIVE"))
+    stop = Event()
+    if failure == "timeout":
+        lease.account_reply = lambda _req: stop.wait(2) and None
+    wire = chunk(QUOTA[:20]) + chunk(QUOTA[20:]) + b"0\r\nX-Test: done\r\n\r\n"
+
+    def upstream_reply(conn, req):
+        if req.headers["authorization"] == f"Bearer {TOKEN_A}":
+            conn.sendall(b"HTTP/1.1 429 X\r\nTransfer-Encoding: chunked\r\nRetry-After: 17\r\n\r\n" + wire)
+        elif failure == "second-quota":
+            respond(conn, 429, QUOTA + b" ")
+
+    upstream = track(HttpUpstream(upstream_reply))
+    try:
+        response = _request(_rotation_bridge(start_bridge, upstream, server, failover=True).port)
+    finally:
+        stop.set()
+    assert response.status == 429 and response.body_raw == wire and response.headers["retry-after"] == "17"
+    assert len(upstream.requests) == (2 if failure in {"second-quota", "eof"} else 1)
+    assert sum(lease.acquires.values()) == (1 if failure in {"rejected", "timeout", "active"} else 2)
+    tail = {"duplicate": ("TRANSIENT",), "eof": ("TRANSIENT",), "second-quota": ("ACCOUNT",)}
+    _assert_reports(lease, "ACCOUNT", *tail.get(failure, ()))
+
+
+def test_nonquota_second_response_relayed_without_geo_or_license_replay(scenario, track, start_bridge) -> None:
+    lease, server = scenario
+
+    def upstream_reply(conn, req):
+        if req.headers["authorization"] == f"Bearer {TOKEN_A}":
+            respond(conn, 429, QUOTA)
+        else:
+            respond(conn, 403, b'{"error":"Your location is not supported"}')
+
+    upstream = track(HttpUpstream(upstream_reply))
+    bridge = _rotation_bridge(start_bridge, upstream, server, failover=True)
+    response = _request(bridge.port)
+    assert response.status == 403 and len(upstream.requests) == 2
+    _assert_reports(lease, "ACCOUNT", "TRANSIENT")
+
+
+@pytest.mark.parametrize("reason", ["down", "remote-error", "no-model", "query"])
+def test_initial_preflight_fails_closed(scenario, track, start_bridge, tmp_path, reason) -> None:
+    lease, server = scenario
+    key = tmp_path / "key"
+    write_key(key, FILE_TOKEN)
+    upstream = track(HttpUpstream(lambda conn, _req: respond(conn)))
+    path = server.path.with_name("missing.sock") if reason == "down" else server.path
+    lease.acquire_error = reason == "remote-error"
+    bridge = start_bridge(lease_config(path, key, port=upstream.port))
+    response = _request(
+        bridge.port, body=b"{}" if reason == "no-model" else BODY, path=PATH + ("?key=x" if reason == "query" else "")
+    )
+    assert response.status == 503 and response.json["error"]["type"] == "pool_key_unavailable"
+    assert not upstream.requests and not lease.reports
+    assert len(server.requests) == (1 if reason == "remote-error" else 0)
+
+
+def test_sse_error_after_downstream_commit_does_not_replay(scenario, track, start_bridge) -> None:
+    lease, server = scenario
+    events = b'data: {"token":"text"}\n\nevent: error\ndata: ' + QUOTA + b"\n\n"
+
+    def upstream_reply(conn, _req):
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+        conn.sendall(chunk(events) + b"0\r\n\r\n")
+
+    upstream = track(HttpUpstream(upstream_reply))
+    response = _request(_rotation_bridge(start_bridge, upstream, server).port)
+    assert (response.status, response.body) == (200, events)
+    assert len(upstream.requests) == 1 and len(server.requests) == 2
+    _assert_reports(lease, "TRANSIENT")
+
+
+def test_incomplete_429_is_relayed_without_replay(scenario, track, start_bridge) -> None:
+    lease, server = scenario
+
+    def truncated(conn, _req):
+        conn.sendall(f"HTTP/1.1 429 X\r\nContent-Length: {len(QUOTA) + 1}\r\n\r\n".encode() + QUOTA)
+
+    upstream = track(HttpUpstream(truncated))
+    response = _request(_rotation_bridge(start_bridge, upstream, server).port)
+    assert (response.status, response.body) == (429, QUOTA)
+    assert len(upstream.requests) == 1
+    _assert_reports(lease, "TRANSIENT")
+
+
+def test_hot_kill_switch_cancels_retry_and_restores_file_mode(scenario, track, start_bridge, tmp_path) -> None:
+    lease, server = scenario
+    key, cfg_path = tmp_path / "key", tmp_path / "config.json"
+    write_key(key, FILE_TOKEN)
+    upstream = track(HttpUpstream(lambda conn, _req: respond(conn, 429, QUOTA)))
+    raw = lease_config(server.path, key, port=upstream.port)
+    cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+    bridge = start_bridge(raw)
+    bridge.server.config_manager = ConfigManager(cfg_path, poll_interval=0)
+
+    def disable(request):
+        raw["adapters"]["opencode-pool"]["pool_max_switches"] = 0
+        cfg_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+        return rpc_result(request, receipt_result())
+
+    lease.account_reply = disable
+    assert _request(bridge.port).status == 429
+    assert _request(bridge.port).status == 429
+    assert _request(bridge.port, path="/go/v1/chat/completions").status == 429
+    assert [req.headers["authorization"] for req in upstream.requests] == [
+        f"Bearer {TOKEN_A}",
+        f"Bearer {FILE_TOKEN}",
+        STALE_HEADERS["Authorization"],
+    ]
+    assert len(server.requests) == 2
+    _assert_reports(lease, "ACCOUNT")
+
+
+def test_concurrent_quota_requests_are_bounded_and_settled(scenario, track, start_bridge, caplog) -> None:
+    lease, server = scenario
+    caplog.set_level(logging.INFO, logger=bridge_server.LOGGER.name)
+
+    def upstream_reply(conn, req):
+        if req.headers["authorization"] == f"Bearer {TOKEN_A}":
+            respond(conn, 429, QUOTA)
+        else:
+            respond(conn, 200, b"ok")
+
+    upstream = track(HttpUpstream(upstream_reply))
+    bridge = _rotation_bridge(start_bridge, upstream, server)
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        results = list(executor.map(lambda _: _request(bridge.port).status, range(6)))
+    assert results == [200] * 6 and len(upstream.requests) == 12
+    assert len(lease.acquires) == 6 and set(lease.acquires.values()) == {2}
+    assert all(session.startswith("georouter-req:") for session in lease.acquires)
+    assert Counter(report["scope"] for report in lease.reports) == {"ACCOUNT": 6, "TRANSIENT": 6}
+    assert len({report["lease_id"] for report in lease.reports}) == 12
+    assert TOKEN_A not in caplog.text and TOKEN_B not in caplog.text
+    assert bridge.slots_idle()
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        [],
+        [("X-OpenCode-Session", "a b")],
+        [("x-opencode-session", "a"), ("X-OpenCode-Session", "b")],
+        [("x-opencode-session", "a"), ("Connection", "X-OpenCode-Session")],
+        [("x-opencode-session", "a"), ("Proxy-Connection", "X-OpenCode-Session")],
+    ],
+)
+def test_opaque_session_for_missing_invalid_duplicate_or_hop_by_hop_header(headers) -> None:
+    req = RequestHead("POST", PATH, "HTTP/1.1", headers)
+    first, second = derive_session_id(req), derive_session_id(req)
+    assert first.startswith("georouter-req:") and second.startswith("georouter-req:") and first != second
+
+
+def test_exact_classifier_boundary() -> None:
+    body = QUOTA.ljust(65536, b" ")
+    assert classify_quota_429(429, body) == "QUOTA_EXHAUSTED"
+    assert classify_quota_429(429, body + b" ") is None
+    assert classify_quota_429(429, b'{"error":{"type":"GoUsageLimitError"},"metadata":null}') == "QUOTA_EXHAUSTED"
+    assert classify_quota_429(429, b'{"error":{"type":"GoUsageLimitError"},"metadata":{"product":null}}') is None
+    assert classify_quota_429(429, b'{"error":{"type":"GoUsageLimitError"},"other":NaN}') is None
