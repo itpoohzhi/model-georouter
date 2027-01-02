@@ -22,6 +22,7 @@ from .pool_credentials import POOL_KEY_LIMIT, Secret
 
 MAX_FRAME = 16384
 _TOKEN = re.compile(r"[\x21-\x7e]+")
+_AcquireOptions = TypedDict("_AcquireOptions", {"timeout_s": float, "ttl_s": int}, total=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,10 +105,10 @@ def _peer_uid(conn: socket.socket) -> int:
             if version == 0:
                 return uid
     elif hasattr(socket, "SO_PEERCRED"):
-        size = struct.calcsize("3i")
+        size = struct.calcsize("i2I")
         raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, size)
         if len(raw) == size:
-            return struct.unpack("3i", raw)[1]
+            return struct.unpack("i2I", raw)[1]
     raise LeaseClientError(LeaseErrorReason.PEER_MISMATCH)
 
 
@@ -122,15 +123,12 @@ def _read_frame(conn: socket.socket, deadline: float) -> bytes:
     frame = bytearray()
     while len(frame) < MAX_FRAME:
         _set_timeout(conn, deadline)
-        chunk = conn.recv(MAX_FRAME - len(frame))
-        if not chunk:
+        if not (chunk := conn.recv(MAX_FRAME - len(frame))):
             break
-        frame.extend(chunk)
         newline = chunk.find(b"\n")
-        if newline == len(chunk) - 1:
-            return bytes(frame)
         if newline >= 0:
-            break
+            return bytes(frame) + chunk[: newline + 1]
+        frame.extend(chunk)
     raise LeaseClientError(LeaseErrorReason.INVALID_FRAME)
 
 
@@ -226,8 +224,13 @@ class PoolLeaseClient:
         return _result(frame, rpc_id)
 
     def acquire_lease(
-        self, vendor_id: str, model_id: str, session_id: str, operation_id: str, *, timeout_s: float = 1.0
+        self, vendor_id: str, model_id: str, session_id: str, operation_id: str, **options: Unpack[_AcquireOptions]
     ) -> LeaseGrant:
+        if options.keys() - {"timeout_s", "ttl_s"}:
+            raise TypeError("unexpected acquire_lease keyword argument")
+        ttl_s = options.get("ttl_s", 60)
+        if type(ttl_s) is not int or ttl_s <= 0:
+            raise ValueError("ttl_s must be a positive integer")
         params = {
             "request_id": uuid4().hex,
             "vendor_id": vendor_id,
@@ -235,9 +238,9 @@ class PoolLeaseClient:
             "session_id": session_id,
             "client": "model-georouter",
             "operation_id": operation_id,
-            "ttl_s": 60,
+            "ttl_s": ttl_s,
         }
-        return _grant(self._rpc("acquire_lease", params, timeout_s), params)
+        return _grant(self._rpc("acquire_lease", params, options.get("timeout_s", 1.0)), params)
 
     def report_outcome(
         self, grant: LeaseGrant, *, timeout_s: float = 1.0, **outcome: Unpack[_Outcome]

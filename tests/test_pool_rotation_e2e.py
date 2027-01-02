@@ -5,18 +5,23 @@ from __future__ import annotations
 import gzip
 import json
 import logging
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from hashlib import sha256
 from threading import Event, Lock
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from model_georouter import bridge_server
+from model_georouter import bridge_server, pool_rotation, retry_budget
 from model_georouter.config import ConfigManager
-from model_georouter.http_wire import RequestHead
+from model_georouter.http_wire import RequestHead, ResponseHead
+from model_georouter.pool_lease_client import LeaseClientError, LeaseErrorReason, PoolLeaseClient
 from model_georouter.pool_rotation import classify_quota_429, derive_session_id
-from tests.helpers import HttpUpstream, chunk, http_request, respond
+from tests.helpers import HttpUpstream, chunk, http_request, parse_response, request_bytes, respond
 from tests.test_pool_go_route import STALE_HEADERS, write_key
 from tests.test_pool_lease_client import (
     FakeLeaseServer,
@@ -236,6 +241,168 @@ def test_initial_preflight_fails_closed(scenario, track, start_bridge, tmp_path,
     assert len(server.requests) == (1 if reason == "remote-error" else 0)
 
 
+def _broker_result(method, params, timeout_s):
+    return grant_result(params, token=TOKEN_A) if method == "acquire_lease" else receipt_result()
+
+
+@pytest.fixture
+def local_request(monkeypatch, tmp_path):
+    key = tmp_path / "key"
+    write_key(key, FILE_TOKEN)
+    raw = lease_config("/unused.sock", key)
+    raw["server"].update(breaker_failure_threshold=1, max_inflight_per_backend=1, total_egress_deadline=90)
+    handler_cls, server_cls = bridge_server._Handler, bridge_server.BridgeServer
+    monkeypatch.setattr(server_cls, "server_bind", lambda self: None)
+    monkeypatch.setattr(server_cls, "server_activate", lambda self: None)
+    upstream = Mock()
+    monkeypatch.setattr(handler_cls, "_connect_upstream", Mock(return_value=upstream))
+    read_head = Mock(return_value=(ResponseHead("HTTP/1.1", 200, "OK", [("Content-Length", "0")]), b""))
+    monkeypatch.setattr(bridge_server, "read_upstream_head_watched", read_head)
+    rpc = Mock(side_effect=_broker_result)
+    monkeypatch.setattr(PoolLeaseClient, "_rpc", rpc)
+    with server_cls(ConfigManager.from_dict(raw)) as server:
+        with monkeypatch.context() as setup:
+            setup.setattr(handler_cls, "handle", lambda self: None)
+            handler = handler_cls(Mock(), ("127.0.0.1", 0), server)
+        yield handler, upstream, rpc, raw
+
+
+def _serve_local(handler, path=PATH):
+    client = handler.request
+    client.sendall.reset_mock()
+    client.recv.return_value = request_bytes("POST", path, BODY, STALE_HEADERS)
+    handler.handle()
+    return parse_response(b"".join(call.args[0] for call in client.sendall.call_args_list))
+
+
+@pytest.mark.parametrize("reason", ["route_unavailable", "bridge_overloaded"])
+def test_route_rejection_has_no_lease_rpcs(local_request, reason) -> None:
+    handler, upstream, rpc, _ = local_request
+    breaker = bridge_server._breaker("opencode-ai", "direct", handler._bridge.config_manager.get().server)
+    now = int(time.monotonic())
+    if reason == "route_unavailable":
+        breaker.record_failure(now)
+        response = _serve_local(handler)
+    else:
+        opened_at = now - breaker.cooldown_ticks
+        breaker.record_failure(opened_at)
+        with handler._bridge.admission.admit("direct", PATH):
+            response = _serve_local(handler)
+        assert breaker.half_open_inflight == 0
+        assert breaker.oldest_opened_at() == opened_at
+    assert response.status == 503 and response.json["error"]["type"] == reason
+    rpc.assert_not_called()
+    upstream.sendall.assert_not_called()
+
+
+def test_lease_acquired_with_admission_ticket_and_deadline_ttl(local_request) -> None:
+    handler, _, rpc, _ = local_request
+    admission = handler._bridge.admission
+
+    def check_ticket(method, params, timeout_s):
+        if method == "acquire_lease":
+            ticket = admission.current()
+            assert ticket.pool == "direct" and ticket.path == PATH
+            assert admission.inflight_for(ticket.egress_key) == 1
+            assert timeout_s == pytest.approx(ticket.deadline.remaining(), abs=0.1)
+            assert timeout_s > 60 and params["ttl_s"] >= timeout_s + 30
+        return _broker_result(method, params, timeout_s)
+
+    rpc.side_effect = check_ticket
+    assert _serve_local(handler).status == 200
+    assert [call.args[0] for call in rpc.call_args_list] == ["acquire_lease", "report_outcome"]
+
+
+@pytest.mark.parametrize("file_key", [True, False])
+def test_reused_handler_drops_lease_before_next_request(local_request, file_key) -> None:
+    handler, upstream, rpc, raw = local_request
+    assert _serve_local(handler).status == 200
+    assert handler._rotation is None
+    assert f"Authorization: Bearer {TOKEN_A}\r\n".encode() in upstream.sendall.call_args_list[0].args[0]
+    raw["adapters"]["opencode-pool"]["pool_max_switches"] = 0
+    handler._bridge.config_manager = ConfigManager.from_dict(raw)
+    path, auth = (
+        (PATH, f"Bearer {FILE_TOKEN}") if file_key else ("/go/v1/chat/completions", STALE_HEADERS["Authorization"])
+    )
+    rpc.reset_mock()
+    upstream.sendall.reset_mock()
+    assert _serve_local(handler, path).status == 200
+    assert handler._rotation is None
+    assert f"Authorization: {auth}\r\n".encode() in upstream.sendall.call_args_list[0].args[0]
+    rpc.assert_not_called()
+
+
+def _quota_head(body):
+    return ResponseHead("HTTP/1.1", 429, "Quota", [("Content-Length", str(len(body)))]), body
+
+
+@pytest.mark.parametrize(("attempt", "expire_at"), [(1, "acquire"), (1, "connect"), (2, "acquire"), (2, "connect")])
+def test_grant_expiry_fails_closed(local_request, monkeypatch, attempt, expire_at) -> None:
+    handler, upstream, rpc, _ = local_request
+    clock = Mock(wraps=datetime)
+    monkeypatch.setattr(pool_rotation, "datetime", clock)
+    bridge_server.read_upstream_head_watched.return_value = _quota_head(QUOTA)
+    grants = []
+
+    def broker(method, params, timeout_s):
+        if method == "report_outcome":
+            return receipt_result()
+        slot = str(len(grants) + 1)
+        result = grant_result(params, slot, lease_id=slot)
+        grants.append(datetime.fromisoformat(result["descriptor"]["expires_at"]))
+        if len(grants) == attempt and expire_at == "acquire":
+            clock.now.return_value = grants[-1]
+        return result
+
+    def connect(*args):
+        if len(grants) == attempt and expire_at == "connect":
+            clock.now.return_value = grants[-1]
+        return upstream
+
+    rpc.side_effect = broker
+    bridge_server._Handler._connect_upstream.side_effect = connect
+    response = _serve_local(handler)
+    assert upstream.sendall.call_count == 2 * (attempt - 1)
+    if attempt == 1:
+        assert response.status == 503 and response.json["error"]["type"] == "pool_key_unavailable"
+    else:
+        assert response.status == 429 and response.body_raw == QUOTA
+    assert [call.args[1]["scope"] for call in rpc.call_args_list if call.args[0] == "report_outcome"] == ["ACCOUNT"] * (
+        attempt - 1
+    )
+
+
+@pytest.mark.parametrize("attempt", [1, 2])
+@pytest.mark.parametrize(("remaining", "timed_out"), [(0.0, False), (0.125, True), (0.125, False)])
+def test_quota_reporting_respects_remaining_deadline(local_request, monkeypatch, attempt, remaining, timed_out) -> None:
+    handler, _, rpc, _ = local_request
+    clock = SimpleNamespace(now=time.monotonic())
+    monkeypatch.setattr(retry_budget, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    reads = bridge_server.read_upstream_head_watched
+    timeouts = []
+
+    def upstream_reply(*args):
+        if reads.call_count == attempt:
+            clock.now = handler._bridge.admission.current().deadline.absolute_deadline - remaining
+        return _quota_head(QUOTA if reads.call_count == 1 else QUOTA + b" ")
+
+    def broker(method, params, timeout_s):
+        if method == "report_outcome":
+            timeouts.append(timeout_s)
+            if reads.call_count == attempt:
+                clock.now += timeout_s
+                if timed_out:
+                    raise LeaseClientError(LeaseErrorReason.TIMEOUT)
+        return grant_result(params, str(reads.call_count)) if method == "acquire_lease" else receipt_result()
+
+    reads.side_effect, rpc.side_effect = upstream_reply, broker
+    response = _serve_local(handler)
+    assert response.status == 429 and response.body_raw == QUOTA
+    assert reads.call_count == attempt
+    assert [call.args[0] for call in rpc.call_args_list].count("acquire_lease") == attempt
+    assert timeouts == [1.0] * (attempt - 1) + ([remaining] if remaining else [])
+
+
 def test_sse_error_after_downstream_commit_does_not_replay(scenario, track, start_bridge) -> None:
     lease, server = scenario
     events = b'data: {"token":"text"}\n\nevent: error\ndata: ' + QUOTA + b"\n\n"
@@ -337,4 +504,6 @@ def test_exact_classifier_boundary() -> None:
     assert classify_quota_429(429, body + b" ") is None
     assert classify_quota_429(429, b'{"error":{"type":"GoUsageLimitError"},"metadata":null}') == "QUOTA_EXHAUSTED"
     assert classify_quota_429(429, b'{"error":{"type":"GoUsageLimitError"},"metadata":{"product":null}}') is None
+    assert classify_quota_429(429, b'{"error":{"type":"GoUsageLimitError"},"metadata":"zen"}') is None
+    assert classify_quota_429(429, b'{"error":{"type":"GoUsageLimitError"},"metadata":[]}') is None
     assert classify_quota_429(429, b'{"error":{"type":"GoUsageLimitError"},"other":NaN}') is None

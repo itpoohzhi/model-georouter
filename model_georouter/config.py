@@ -463,7 +463,9 @@ def _expand_pool_socket(value: str, path: str) -> str:
     components = expanded.parts[1:]
     if not expanded.is_absolute() or not components or ".." in components:
         raise ConfigError(f"{path}.pool_socket: expected an absolute socket path without traversal")
-    if components[0] == "dev" or any(marker in part.lower() for part in components for marker in _SYNC_DIR_MARKERS):
+    if components[0].lower() == "dev" or any(
+        marker in part.lower() for part in components for marker in _SYNC_DIR_MARKERS
+    ):
         raise ConfigError(f"{path}.pool_socket: device and synchronized paths are not allowed")
     return str(expanded)
 

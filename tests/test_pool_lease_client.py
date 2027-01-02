@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from socketserver import StreamRequestHandler, ThreadingUnixStreamServer
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from unittest.mock import Mock
 
 import pytest
 
@@ -94,6 +96,34 @@ def _acquire(path: Path, *, timeout_s: float = 1.0):
     return PoolLeaseClient(str(path)).acquire_lease(VENDOR, MODEL, SESSION, "test-operation", timeout_s=timeout_s)
 
 
+def test_linux_peer_uid_is_unsigned(monkeypatch) -> None:
+    monkeypatch.setattr(lease_api.sys, "platform", "linux")
+    monkeypatch.setattr(lease_api.socket, "SO_PEERCRED", 17, raising=False)
+    conn = Mock()
+    conn.getsockopt.return_value = struct.pack("i2I", 123, 2**31 + 1, 1000)
+    assert lease_api._peer_uid(conn) == 2**31 + 1
+    conn.getsockopt.assert_called_once_with(lease_api.socket.SOL_SOCKET, 17, struct.calcsize("i2I"))
+
+
+@pytest.mark.parametrize("offset", [0, 1])
+def test_read_frame_stops_at_first_newline(offset) -> None:
+    frame = b'{"jsonrpc":"2.0","id":"test","result":{}}\n'
+    wire = frame + b"trailing bytes"
+    split = len(frame) - 1 + offset
+    conn = Mock()
+    conn.recv.side_effect = [wire[:split], wire[split:]]
+    assert lease_api._read_frame(conn, time.monotonic() + 1) == frame
+
+
+@pytest.mark.parametrize("ttl_s", [True, 0, -1, 60.0])
+def test_acquire_rejects_nonpositive_or_noninteger_ttl(monkeypatch, ttl_s) -> None:
+    rpc = Mock()
+    monkeypatch.setattr(PoolLeaseClient, "_rpc", rpc)
+    with pytest.raises(ValueError, match="ttl_s"):
+        PoolLeaseClient("/missing.sock").acquire_lease(VENDOR, MODEL, SESSION, "test-operation", ttl_s=ttl_s)
+    rpc.assert_not_called()
+
+
 def test_acquire_and_report(lease_path, track) -> None:
     server = track(FakeLeaseServer(lease_path, _success))
     grant = _acquire(lease_path)
@@ -108,6 +138,7 @@ def test_acquire_and_report(lease_path, track) -> None:
     acquire, report = server.requests
     assert isinstance(acquire["id"], str) and acquire["id"] != report["id"]
     assert acquire["params"]["operation_id"] == "test-operation"
+    assert acquire["params"]["ttl_s"] == 60
     assert report["params"] == {
         "request_id": report["params"]["request_id"],
         "lease_id": grant.lease_id,

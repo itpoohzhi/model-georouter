@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import io
+import math
 import re
 import socket
 import time
@@ -32,19 +33,10 @@ _INFERENCE = re.compile(
     r"/inference/go/(?:openai/v1/(?:responses|chat/completions)|anthropic/v1/messages|"
     r"google/v1beta/models/[^/:]+:(?:generateContent|streamGenerateContent))"
 )
-POOL_CREDENTIAL_HEADERS = frozenset(
-    {
-        "authorization",
-        "proxy-authorization",
-        "x-api-key",
-        "anthropic-api-key",
-        "api-key",
-        "x-goog-api-key",
-        "x-auth-token",
-        "x-access-token",
-        "cookie",
-    }
-)
+POOL_CREDENTIAL_HEADERS = frozenset({
+    "authorization", "proxy-authorization", "x-api-key", "anthropic-api-key", "api-key",
+    "x-goog-api-key", "x-auth-token", "x-access-token", "cookie",
+})  # fmt: skip
 
 
 def classify_quota_429(status: int, body: bytes) -> str | None:
@@ -59,7 +51,7 @@ def classify_quota_429(status: int, body: bytes) -> str | None:
     error, metadata = data.get("error"), data.get("metadata")
     if not isinstance(error, dict) or error.get("type") != "GoUsageLimitError":
         return None
-    if isinstance(metadata, dict) and metadata.get("product", "go") != "go":
+    if metadata is not None and (not isinstance(metadata, dict) or metadata.get("product", "go") != "go"):
         return None
     return _QUOTA
 
@@ -159,6 +151,10 @@ def _quota_reason(body: bytes | None, encoding: str) -> str | None:
     return classify_quota_429(429, body)
 
 
+def _grant_active(grant: LeaseGrant) -> bool:
+    return grant.expires_at > datetime.now(UTC)
+
+
 class PoolRotation:
     def __init__(self, cfg: AdapterConfig, session_id: str):
         self._cfg, self._session_id = cfg, session_id
@@ -168,27 +164,34 @@ class PoolRotation:
 
     @property
     def secret(self) -> str:
-        assert self._grant is not None
+        if self._grant is None or not _grant_active(self._grant):
+            self._grant = None
+            raise PoolKeyUnavailableError("lease_expired")
         return self._grant.secret.value
 
     def acquire(self, model: str | None, deadline: EgressDeadline) -> None:
         if not model:
             raise PoolKeyUnavailableError("model_required")
+        remaining = deadline.remaining()
+        ttl_s = max(60, min(3600, math.ceil(remaining) + 30))
         try:
             self._grant = self._client.acquire_lease(
-                self._cfg.pool_vendor_id, model, self._session_id, uuid4().hex, timeout_s=deadline.remaining()
+                self._cfg.pool_vendor_id, model, self._session_id, uuid4().hex, timeout_s=remaining, ttl_s=ttl_s
             )
         except LeaseClientError:
             raise PoolKeyUnavailableError("lease_unavailable") from None
+        _ = self.secret
 
-    def settle(self, reason: str = "") -> OutcomeReceipt | None:
+    def settle(self, reason: str = "", *, timeout_s: float | None = None) -> OutcomeReceipt | None:
         grant, self._grant = self._grant, None
-        if grant is None:
+        if grant is None or (timeout_s is not None and timeout_s <= 0):
             return None
+        timeout = min(1.0, timeout_s) if timeout_s is not None else 1.0
         scope, target = ("ACCOUNT", "@lease-account") if reason else ("TRANSIENT", grant.egress_profile_id)
+        now = datetime.now(UTC)
         try:
             return self._client.report_outcome(
-                grant, healthy=False, scope=scope, target=target, reason=reason, observed_at=datetime.now(UTC)
+                grant, healthy=False, scope=scope, target=target, reason=reason, observed_at=now, timeout_s=timeout
             )
         except LeaseClientError:
             return None
@@ -209,7 +212,7 @@ class PoolRotation:
             return
         assert self._grant is not None
         tried_slot = self._grant.slot_id
-        receipt = self.settle(_QUOTA)
+        receipt = self.settle(_QUOTA, timeout_s=deadline.remaining())
         if receipt and receipt.accepted and receipt.lease_state == "RELEASED" and self._retry(handler, tried_slot):
             return
         handler._send_transformed_response(*original, preserve_framing=True)
@@ -219,22 +222,20 @@ class PoolRotation:
             return False
         try:
             self.acquire(handler.model, self._deadline)
-        except PoolKeyUnavailableError:
-            return False
-        assert self._grant is not None
-        if self._grant.slot_id == tried_slot or not self._still_enabled(handler):
-            return False
-        self._quota_response = None
-        handler.replayed = True
-        handler._bridge.metrics.incr("replays")
-        try:
+            assert self._grant is not None
+            if self._grant.slot_id == tried_slot or not self._still_enabled(handler) or self._deadline.expired():
+                return False
+            self._quota_response = None
+            _ = self.secret
+            handler.replayed = True
+            handler._bridge.metrics.incr("replays")
             handler._attempt(handler.pool_name, "", self._deadline, allow_fallback=False)
         except Exception:
             if handler.committed:
                 raise
             return False
         if self._quota_response is not None:
-            self.settle(_QUOTA)
+            self.settle(_QUOTA, timeout_s=self._deadline.remaining())
             return False
         return True
 
@@ -242,10 +243,8 @@ class PoolRotation:
         _, snapshot, _, req, route, _, _, inspector = handler._ctx
         if head.status != 429 or handler.committed or req.method != "POST" or not inspector.size:
             return False
-        if (
-            not _INFERENCE.fullmatch(route.path)
-            or (head.get("content-type") or "").lower().split(";", 1)[0].strip() == "text/event-stream"
-        ):
+        content_type = (head.get("content-type") or "").lower().split(";", 1)[0].strip()
+        if not _INFERENCE.fullmatch(route.path) or content_type == "text/event-stream":
             return False
         encoding = ",".join(header_values(head.headers, "content-encoding")).strip().lower() or "identity"
         if encoding not in {"identity", "gzip"}:

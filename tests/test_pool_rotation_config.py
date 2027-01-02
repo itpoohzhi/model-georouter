@@ -71,6 +71,8 @@ def test_pilot_vendor_allowlist() -> None:
         "/",
         "//",
         "/dev/lease.sock",
+        "/DEV/lease.sock",
+        "/Dev/lease.sock",
         "//dev/lease.sock",
         "/tmp/a/../lease.sock",
         "/tmp/a\x00.sock",

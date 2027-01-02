@@ -709,6 +709,7 @@ class _Handler(socketserver.BaseRequestHandler):
                 _ensure_anthropic_beta(req, THINKING_BINDING_BETA)
 
     def _serve(self, sock: socket.socket) -> None:
+        self._pool_secret, self._pool_session, self._rotation = "", "", None
         srv = self._bridge
         snapshot = srv.config_manager.get()
         cfg = snapshot.server
@@ -743,8 +744,6 @@ class _Handler(socketserver.BaseRequestHandler):
         route = runtime.registry.resolve(path)
         if route is None:
             raise NotFoundError(f"no adapter serves path {path}")
-        self._pool_secret = ""
-        self._pool_session = ""
         adapter_cfg = snapshot.adapters[route.adapter]
         up_cfg = snapshot.upstreams[route.upstream]
         if adapter_cfg.key_file:
@@ -768,13 +767,11 @@ class _Handler(socketserver.BaseRequestHandler):
             budget = srv.admission.f08_v2_budget
             long_hdr = egress_admission.is_streaming_request(path, stream_body=inspector.stream and budget is not None)
             deadline = EgressDeadline.from_timeout(budget.t_idle if budget is not None and long_hdr else cfg.total_egress_deadline)  # fmt: skip
-            if self._rotation is not None:
-                self._rotation.acquire(self.model, deadline)
             upstream, fallback, now_tick = up_cfg, snapshot.geo_fallback_pool, int(time.monotonic())
             replay_pool = fallback if (fallback and fallback != decision.pool and _is_direct(snapshot.pools[decision.pool]) and self.retry_allowed and snapshot.failover.enabled) else ""  # fmt: skip
             probe = decision.pool if _breaker(route.upstream, decision.pool, cfg).try_acquire(now_tick) else ""
             pool_name, replay_pool = (decision.pool, replay_pool) if probe or not replay_pool else (replay_pool, "")
-            if should_reject_breaker_floor(
+            if (self._rotation is not None and not probe) or should_reject_breaker_floor(
                 bool(probe), pool_name, decision.pool, _breaker(route.upstream, pool_name, cfg), now_tick
             ):
                 return self._respond_json(
@@ -785,7 +782,9 @@ class _Handler(socketserver.BaseRequestHandler):
                 with srv.admission.admit(pool_name, path, deadline=deadline, is_stream=inspector.stream) as ticket:
                     _ = srv.config_manager.retry_budget.mint_on_admitted_primary()
                     if self._rotation is not None:
-                        return self._rotation.run(self, pool_name, ticket.deadline, probe)
+                        self._rotation.acquire(self.model, ticket.deadline)
+                        attempt_probe, probe = probe, ""
+                        return self._rotation.run(self, pool_name, ticket.deadline, attempt_probe)
                     while True:
                         try:
                             self._attempt(pool_name, replay_pool, ticket.deadline, probe=probe)
@@ -800,9 +799,13 @@ class _Handler(socketserver.BaseRequestHandler):
                 srv.metrics.incr("replays")
                 self.replayed = True
                 self._attempt(fallback, "", deadline, False, fallback if _breaker(route.upstream, fallback, cfg).try_acquire(now_tick) else "")  # fmt: skip
+            finally:
+                if self._rotation is not None and probe:
+                    _breaker(route.upstream, probe, cfg).release_probe(None)
         finally:
-            if self._rotation is not None:
-                self._rotation.settle()
+            rotation, self._rotation = self._rotation, None
+            if rotation is not None:
+                rotation.settle()
             if getattr(self, "_meta_key", None) is not None:
                 srv.metadata_cache.complete(self._meta_key, 502, (), b"")
                 self._meta_key = None
