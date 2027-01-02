@@ -186,12 +186,9 @@ class RouteCircuitBreaker:
             self._half_open_inflight = int(state is BreakerState.HALF_OPEN)
             return True
 
-    def release_probe(self, success: bool | None, now_tick: int = 0) -> None:
-        """Освобождает пробу; None сохраняет состояние, если попытка не началась."""
+    def release_probe(self, success: bool, now_tick: int = 0) -> None:
         with self._lock:
             self._half_open_inflight = 0
-            if success is None:
-                return
             for state in self._scopes.values():
                 if success:
                     state.failures, state.opened_at = 0, None

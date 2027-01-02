@@ -135,9 +135,6 @@ class AdapterConfig:
     key_file: str = ""
     session_header_enabled: bool = False
     session_header_value: str = field(default="", repr=False)
-    pool_socket: str = ""
-    pool_vendor_id: str = ""
-    pool_max_switches: int = 0
 
 
 @dataclass(frozen=True)
@@ -440,49 +437,6 @@ def validate_session_header_fields(
     return enabled, value
 
 
-_POOL_LEASE_FIELDS = {"pool_socket", "pool_vendor_id", "pool_max_switches"}
-_SYNC_DIR_MARKERS = (
-    "googledrive",
-    "icloud",
-    "mobiledocuments",
-    "dropbox",
-    "onedrive",
-    "yandexdisk",
-    "cloudstorage",
-    "clouddocs",
-)
-
-
-def _expand_pool_socket(value: str, path: str) -> str:
-    if "\x00" in value:
-        raise ConfigError(f"{path}.pool_socket: NUL is not allowed")
-    try:
-        expanded = Path(value).expanduser()
-    except RuntimeError:
-        raise ConfigError(f"{path}.pool_socket: '~' expansion failed") from None
-    components = expanded.parts[1:]
-    if not expanded.is_absolute() or not components or ".." in components:
-        raise ConfigError(f"{path}.pool_socket: expected an absolute socket path without traversal")
-    if components[0].lower() == "dev" or any(
-        marker in part.lower() for part in components for marker in _SYNC_DIR_MARKERS
-    ):
-        raise ConfigError(f"{path}.pool_socket: device and synchronized paths are not allowed")
-    return str(expanded)
-
-
-def _parse_pool_lease(name: str, section: Mapping[str, object], path: str) -> tuple[str, str, int]:
-    if name != "opencode-pool" and _POOL_LEASE_FIELDS.intersection(section):
-        raise ConfigError(f"{path}: pool lease fields are allowed only for adapter 'opencode-pool'")
-    switches = _integer(section, "pool_max_switches", 0, path, maximum=1)
-    vendor = _string(section, "pool_vendor_id", "", path)
-    sock = _string(section, "pool_socket", "", path)
-    if vendor and vendor != "opencode-go":
-        raise ConfigError(f"{path}.pool_vendor_id: expected 'opencode-go'")
-    if switches and not (sock and vendor):
-        raise ConfigError(f"{path}: pool_socket and pool_vendor_id are required for lease mode")
-    return _expand_pool_socket(sock, path) if sock else "", vendor, switches
-
-
 def _parse_adapters(
     raw: object, upstreams: Mapping[str, UpstreamConfig], pools: Mapping[str, PoolConfig] | None = None
 ) -> dict[str, AdapterConfig]:
@@ -525,7 +479,6 @@ def _parse_adapters(
             path,
             present="session_header_enabled" in section or "session_header_value" in section,
         )
-        pool_socket, pool_vendor_id, pool_max_switches = _parse_pool_lease(name, section, path)
         adapters[name] = AdapterConfig(
             prefixes,
             _string(section, "upstream", default_upstream, path),
@@ -533,9 +486,6 @@ def _parse_adapters(
             key_file=key_file,
             session_header_enabled=session_enabled,
             session_header_value=session_value,
-            pool_socket=pool_socket,
-            pool_vendor_id=pool_vendor_id,
-            pool_max_switches=pool_max_switches,
         )
     for name, adapter in adapters.items():
         if adapter.upstream not in upstreams:
