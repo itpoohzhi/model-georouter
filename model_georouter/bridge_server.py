@@ -15,15 +15,7 @@ from dataclasses import dataclass, replace
 from typing import cast
 from urllib.parse import urlsplit
 
-from . import (
-    SERVICE_NAME,
-    SERVICE_NAME_ALIASES,
-    __version__,
-    config_guard,
-    egress_admission,
-    egress_hedge,
-    pool_rotation,
-)
+from . import SERVICE_NAME, SERVICE_NAME_ALIASES, __version__, config_guard, egress_admission, egress_hedge
 from ._typing import override
 from .adapters import AdapterRegistry, AdapterRoute, AdminAdapter, ClientAdapter
 from .adapters.opencode import is_opencode_upstream_route
@@ -45,6 +37,7 @@ from .errors import (
     EgressTimeoutError,
     FramingError,
     NotFoundError,
+    PoolKeyUnavailableError,
     SlotsExhaustedError,
     UpstreamProtocolError,
     UpstreamTimeoutError,
@@ -61,6 +54,7 @@ from .http_wire import (
     connection_tokens,
     framing_for_request,
     framing_for_response,
+    header_values,
     parse_request_head,
     parse_response_head,
     read_head_block,
@@ -109,7 +103,19 @@ OVERLOADED_503 = (
     b"Connection: close\r\nContent-Length: 20\r\n\r\nService Unavailable\n"
 )
 SKIPPED_REQUEST_HEADERS = frozenset({"host", "accept-encoding", "content-length", "expect"})
-POOL_CREDENTIAL_HEADERS = pool_rotation.POOL_CREDENTIAL_HEADERS
+POOL_CREDENTIAL_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "anthropic-api-key",
+        "api-key",
+        "x-goog-api-key",
+        "x-auth-token",
+        "x-access-token",
+        "cookie",
+    }
+)
 _REPLAY_FLAGS = {"header_timeout": "timed_out", "protocol_error": "protocol_error"}
 _REQ_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 LICENSE_403_RETRIES = 2
@@ -525,7 +531,6 @@ def build_upstream_request(
 
 class _Handler(socketserver.BaseRequestHandler):
     _last_proxy_endpoint: ProxyEndpoint | None = None
-    _rotation: pool_rotation.PoolRotation | None = None
     committed: bool
     body_done: bool
     replayed: bool
@@ -709,7 +714,6 @@ class _Handler(socketserver.BaseRequestHandler):
                 _ensure_anthropic_beta(req, THINKING_BINDING_BETA)
 
     def _serve(self, sock: socket.socket) -> None:
-        self._pool_secret, self._pool_session, self._rotation = "", "", None
         srv = self._bridge
         snapshot = srv.config_manager.get()
         cfg = snapshot.server
@@ -744,10 +748,40 @@ class _Handler(socketserver.BaseRequestHandler):
         route = runtime.registry.resolve(path)
         if route is None:
             raise NotFoundError(f"no adapter serves path {path}")
-        adapter_cfg = snapshot.adapters[route.adapter]
+        # Pool-маршрут: свежий ключ из файла на каждый запрос, fail-closed до cache/тела/upstream.
+        self._pool_secret = ""
+        self._pool_session = ""
+        pool_key_file = snapshot.adapters[route.adapter].key_file
+        if pool_key_file:
+            # `x-opencode-session`: клиентские заголовки не меняются, на логический запрос ровно один счётчик.
+            adapter_cfg = snapshot.adapters[route.adapter]
+            hop_tokens = {
+                token.strip().lower()
+                for name in ("connection", "proxy-connection")
+                for value in header_values(req.headers, name)
+                for token in value.split(",")
+            }
+            if "x-opencode-session" in hop_tokens:
+                srv.metrics.incr("pool_session_header_hop_by_hop")
+            elif header_values(req.headers, "x-opencode-session"):
+                srv.metrics.incr("pool_session_header_client_passed")
+            elif adapter_cfg.session_header_enabled and adapter_cfg.session_header_value:
+                self._pool_session = adapter_cfg.session_header_value
+                srv.metrics.incr("pool_session_header_injected")
+            else:
+                srv.metrics.incr("pool_session_header_disabled")
+            if query:
+                srv.metrics.incr("pool_key_unavailable_invalid_request")
+                raise PoolKeyUnavailableError("invalid_request")
+            secret, failure = read_secret(pool_key_file)
+            if failure is not None:
+                srv.metrics.incr(f"pool_key_unavailable_{failure.reason}")
+                raise PoolKeyUnavailableError(failure.reason)
+            srv.metrics.incr("pool_key_ok")
+            self._pool_secret = secret.value
+            req.headers[:] = [(k, v) for k, v in req.headers if k.lower() not in POOL_CREDENTIAL_HEADERS]
         up_cfg = snapshot.upstreams[route.upstream]
-        if adapter_cfg.key_file:
-            pool_rotation.prepare_request(self, req, adapter_cfg, query, read_secret)
+        if pool_key_file:
             # Секрет не участвует в cache-key: pool-маршрут полностью обходит metadata-cache.
             self._meta_key = None
         else:
@@ -764,27 +798,23 @@ class _Handler(socketserver.BaseRequestHandler):
             decision = runtime.router.decide(self.model, route.upstream, srv.geo_cache, default_pool=route.pool or None)
             if decision.source == "geo_cache":
                 srv.metrics.incr("geo_cache_hits")
-            budget = srv.admission.f08_v2_budget
-            long_hdr = egress_admission.is_streaming_request(path, stream_body=inspector.stream and budget is not None)
-            deadline = EgressDeadline.from_timeout(budget.t_idle if budget is not None and long_hdr else cfg.total_egress_deadline)  # fmt: skip
             upstream, fallback, now_tick = up_cfg, snapshot.geo_fallback_pool, int(time.monotonic())
             replay_pool = fallback if (fallback and fallback != decision.pool and _is_direct(snapshot.pools[decision.pool]) and self.retry_allowed and snapshot.failover.enabled) else ""  # fmt: skip
             probe = decision.pool if _breaker(route.upstream, decision.pool, cfg).try_acquire(now_tick) else ""
             pool_name, replay_pool = (decision.pool, replay_pool) if probe or not replay_pool else (replay_pool, "")
-            if (self._rotation is not None and not probe) or should_reject_breaker_floor(
+            if should_reject_breaker_floor(
                 bool(probe), pool_name, decision.pool, _breaker(route.upstream, pool_name, cfg), now_tick
             ):
                 return self._respond_json(
                     sock, 503, {"error": {"message": "route circuit breaker open", "type": "route_unavailable"}}
                 )
+            budget = srv.admission.f08_v2_budget
+            long_hdr = egress_admission.is_streaming_request(path, stream_body=inspector.stream and budget is not None)
+            deadline = EgressDeadline.from_timeout(budget.t_idle if budget is not None and long_hdr else cfg.total_egress_deadline)  # fmt: skip
             self._context = (sock, snapshot, runtime, req, route, query, upstream, inspector)
             try:
                 with srv.admission.admit(pool_name, path, deadline=deadline, is_stream=inspector.stream) as ticket:
                     _ = srv.config_manager.retry_budget.mint_on_admitted_primary()
-                    if self._rotation is not None:
-                        self._rotation.acquire(self.model, ticket.deadline)
-                        attempt_probe, probe = probe, ""
-                        return self._rotation.run(self, pool_name, ticket.deadline, attempt_probe)
                     while True:
                         try:
                             self._attempt(pool_name, replay_pool, ticket.deadline, probe=probe)
@@ -799,13 +829,7 @@ class _Handler(socketserver.BaseRequestHandler):
                 srv.metrics.incr("replays")
                 self.replayed = True
                 self._attempt(fallback, "", deadline, False, fallback if _breaker(route.upstream, fallback, cfg).try_acquire(now_tick) else "")  # fmt: skip
-            finally:
-                if self._rotation is not None and probe:
-                    _breaker(route.upstream, probe, cfg).release_probe(None)
         finally:
-            rotation, self._rotation = self._rotation, None
-            if rotation is not None:
-                rotation.settle()
             if getattr(self, "_meta_key", None) is not None:
                 srv.metadata_cache.complete(self._meta_key, 502, (), b"")
                 self._meta_key = None
@@ -930,19 +954,16 @@ class _Handler(socketserver.BaseRequestHandler):
                 break
             _ = framing.feed(chunk)
 
-    def _send_transformed_response(
-        self, new_head: ResponseHead, new_body: bytes, *, preserve_framing: bool = False
-    ) -> None:
+    def _send_transformed_response(self, new_head: ResponseHead, new_body: bytes) -> None:
         sock, snapshot, _, req, *_ = self._ctx
         srv, cfg = self._bridge, snapshot.server
-        if not preserve_framing:
-            norm = [(k, v) for k, v in new_head.headers if k.lower() not in {"transfer-encoding", "content-length"}]
-            norm.append(("Content-Length", str(len(new_body))))
-            new_head = ResponseHead(new_head.version, new_head.status, new_head.reason, norm)
-        self.status, self.committed = new_head.status, True
+        norm = [(k, v) for k, v in new_head.headers if k.lower() not in {"transfer-encoding", "content-length"}]
+        norm.append(("Content-Length", str(len(new_body))))
+        final_head = ResponseHead(new_head.version, new_head.status, new_head.reason, norm)
+        self.status, self.committed = final_head.status, True
         try:
             sock.settimeout(cfg.body_timeout)
-            sock.sendall(build_client_head(new_head))
+            sock.sendall(build_client_head(final_head))
             self._mark_ttft()
             if req.method != "HEAD" and new_body:
                 sock.sendall(new_body)
@@ -980,8 +1001,6 @@ class _Handler(socketserver.BaseRequestHandler):
         )
 
     def _finish_upstream_response(self, up: socket.socket, head: ResponseHead, rest: bytes, replay: str) -> None:
-        if self._rotation is not None and self._rotation.intercept(self, up, head, rest):
-            return
         _, snapshot, runtime, req, route, *_ = self._ctx
         srv, cfg = self._bridge, snapshot.server
         adapter = runtime.registry.get(route.adapter)
@@ -1047,7 +1066,7 @@ class _Handler(socketserver.BaseRequestHandler):
             connect_timeout=bounded_setup_timeout(
                 max(0.1, dl.remaining()), s.connect_timeout, max_setup_s=cfg.setup_timeout_cap_s
             ),
-            retries=0 if self._rotation is not None else bounded_max_attempts(s.retries, cap=cfg.max_attempts_per_op),
+            retries=bounded_max_attempts(s.retries, cap=cfg.max_attempts_per_op),
         )
         return self._bridge.egress.connect(
             pool, (up.host, up.port), bounded, handler=(self, dl, EgressTimeoutError), up=up, single=single
@@ -1065,9 +1084,7 @@ class _Handler(socketserver.BaseRequestHandler):
                     query,
                     upstream,
                     len(body),
-                    self._rotation.secret_for_send(self)
-                    if self._rotation is not None
-                    else getattr(self, "_pool_secret", ""),
+                    getattr(self, "_pool_secret", ""),
                     getattr(self, "_pool_session", ""),
                 )
             )
